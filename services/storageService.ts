@@ -1,10 +1,14 @@
 import {
-  supabase,
   isSupabaseConfigured,
-  validateSupabaseConfig,
-  getClientAuthToken,
 } from './supabaseClient';
-import { saveMediaItem } from '../utils/mediaStorage';
+import {
+  getRegisteredExternalProvider,
+  serverLocalStorageProvider,
+  supabaseStorageProvider,
+  SUPABASE_TUS_THRESHOLD_BYTES,
+  ProviderUploadContext,
+} from './storageProviders';
+import { createTransportAbortError } from './uploadTransport';
 
 export const MAX_VIDEO_UPLOAD_BYTES = 100 * 1024 * 1024; // 100 MB max video selection
 export const MAX_SERVER_UPLOAD_BYTES = 35 * 1024 * 1024; // 35 MB matches /api/storage/upload server limit
@@ -153,7 +157,7 @@ export function detectVideoMimeFromBytes(
 
 const UNSUPPORTED_VIDEO_EXTENSIONS = new Set(['mkv', 'avi', 'wmv', 'flv', 'ts', 'mts', 'vob']);
 
-async function readBlobHeaderBytes(blob: Blob, maxBytes = 64): Promise<Uint8Array> {
+export async function readBlobHeaderBytes(blob: Blob, maxBytes = 64): Promise<Uint8Array> {
   const slice = blob.slice(0, Math.min(blob.size, maxBytes));
   const readPromise = (async () => {
     if (typeof (slice as any).arrayBuffer === 'function') {
@@ -358,7 +362,7 @@ export interface UploadMediaOptions {
 }
 
 function createAbortError(message = 'The upload operation was aborted.'): DOMException {
-  return new DOMException(message, 'AbortError');
+  return createTransportAbortError(message);
 }
 
 function readBlobAsDataUrl(
@@ -399,101 +403,6 @@ function readBlobAsDataUrl(
   });
 }
 
-function sendXhrUpload(params: {
-  url: string;
-  method?: string;
-  headers: Record<string, string>;
-  body: Blob | string;
-  signal: AbortSignal;
-  totalBytes: number;
-  onProgress?: (info: UploadProgressInfo) => void;
-  progressBasePercent?: number;
-  progressMaxPercent?: number;
-}): Promise<{ status: number; responseText: string }> {
-  return new Promise((resolve, reject) => {
-    if (params.signal.aborted) {
-      return reject(createAbortError());
-    }
-    const xhr = new XMLHttpRequest();
-    const basePct = params.progressBasePercent ?? 0;
-    const maxPct = params.progressMaxPercent ?? 95;
-    let settled = false;
-
-    const cleanup = () => {
-      params.signal.removeEventListener('abort', onAbort);
-    };
-
-    const onAbort = () => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      try {
-        xhr.abort();
-      } catch {}
-      reject(createAbortError());
-    };
-
-    params.signal.addEventListener('abort', onAbort, { once: true });
-
-    xhr.open(params.method || 'POST', params.url, true);
-    Object.entries(params.headers).forEach(([key, value]) => {
-      if (value !== undefined && value !== null) {
-        xhr.setRequestHeader(key, value);
-      }
-    });
-
-    if (xhr.upload) {
-      xhr.upload.onprogress = (ev) => {
-        if (!params.onProgress) return;
-        const total = ev.lengthComputable && ev.total > 0 ? ev.total : params.totalBytes;
-        const ratio = total > 0 ? Math.min(1, Math.max(0, ev.loaded / total)) : 0;
-        const percent = Math.min(
-          maxPct,
-          Math.max(basePct, Math.round(basePct + ratio * (maxPct - basePct)))
-        );
-        params.onProgress({
-          stage: 'uploading',
-          percent,
-          loadedBytes: ev.loaded,
-          totalBytes: total,
-        });
-      };
-
-      xhr.upload.onloadend = () => {
-        params.onProgress?.({
-          stage: 'processing',
-          percent: Math.max(maxPct, 96),
-          loadedBytes: params.totalBytes,
-          totalBytes: params.totalBytes,
-        });
-      };
-    }
-
-    xhr.onload = () => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      resolve({ status: xhr.status, responseText: xhr.responseText || '' });
-    };
-
-    xhr.onerror = () => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      reject(new Error('Network error occurred while uploading video. Please check your connection and retry.'));
-    };
-
-    xhr.onabort = () => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      reject(createAbortError());
-    };
-
-    xhr.send(params.body);
-  });
-}
-
 /**
  * Uploads a file (image or video) persistently to Supabase Storage or server disk fallback.
  * Guarantees that the media has a permanent URL that survives page refresh, reports genuine
@@ -511,20 +420,27 @@ export async function uploadMediaItem(
   let blob: Blob;
   let mimeType: string;
   let rawFileName = options.fileName || '';
+  const lastModified = source instanceof File ? source.lastModified : undefined;
 
   const requestController = new AbortController();
   let timedOut = false;
-  const timeoutMs = options.timeoutMs ?? DEFAULT_UPLOAD_TIMEOUT_MS;
-  const timeoutTimer =
-    timeoutMs > 0
-      ? setTimeout(() => {
-          timedOut = true;
-          requestController.abort();
-        }, timeoutMs)
-      : null;
+  let timeoutTimer: ReturnType<typeof setTimeout> | null = null;
 
   const forwardExternalAbort = () => requestController.abort();
   options.signal?.addEventListener('abort', forwardExternalAbort, { once: true });
+
+  const armWholeUploadTimeout = (ms: number) => {
+    if (timeoutTimer) {
+      clearTimeout(timeoutTimer);
+      timeoutTimer = null;
+    }
+    if (ms > 0) {
+      timeoutTimer = setTimeout(() => {
+        timedOut = true;
+        requestController.abort();
+      }, ms);
+    }
+  };
 
   const throwIfCancelledOrTimedOut = () => {
     if (options.signal?.aborted) {
@@ -536,6 +452,9 @@ export async function uploadMediaItem(
   };
 
   try {
+    // Provisional timeout for reading blob URLs before we inspect size
+    armWholeUploadTimeout(options.timeoutMs ?? DEFAULT_UPLOAD_TIMEOUT_MS);
+
     if (typeof source === 'string') {
       if (source.startsWith('data:')) {
         const extracted = dataUrlToBlob(source);
@@ -598,9 +517,25 @@ export async function uploadMediaItem(
       throw new Error('Selected media file is empty (0 bytes). Please choose a valid file.');
     }
 
+    // Resumable TUS handles its own per-chunk stall timeout; avoid interrupting healthy multi-chunk transfers
+    const externalProvider = getRegisteredExternalProvider();
+    const usesChunkedTus =
+      options.timeoutMs === undefined &&
+      ((externalProvider && externalProvider.isAvailable() && externalProvider.supportsResumable) ||
+        (supabaseStorageProvider.isAvailable() && blob.size > SUPABASE_TUS_THRESHOLD_BYTES));
+    if (usesChunkedTus && timeoutTimer) {
+      clearTimeout(timeoutTimer);
+      timeoutTimer = null;
+    }
+
     // Normalize missing or Android gallery MIME types for videos before upload
     if (options.type === 'video' || mimeType.startsWith('video/') || mimeType === '') {
-      if (!mimeType || mimeType === 'application/octet-stream' || mimeType === 'video/quicktime' || mimeType === 'video/x-m4v') {
+      if (
+        !mimeType ||
+        mimeType === 'application/octet-stream' ||
+        mimeType === 'video/quicktime' ||
+        mimeType === 'video/x-m4v'
+      ) {
         try {
           const headerBytes = await readBlobHeaderBytes(blob, 64);
           const detected = detectVideoMimeFromBytes(headerBytes);
@@ -626,269 +561,90 @@ export async function uploadMediaItem(
 
     throwIfCancelledOrTimedOut();
 
-    // 1. Attempt Supabase Storage Upload if configured
+    const providerCtx: ProviderUploadContext = {
+      blob,
+      sanitizedFileName,
+      uniquePath,
+      mimeType,
+      determinedType,
+      userId: options.userId,
+      visibility: options.visibility,
+      lastModified,
+      signal: requestController.signal,
+      isDataUrl,
+      originalDataUrl: isDataUrl ? (source as string) : undefined,
+      readBlobAsDataUrl,
+      onProgress: options.onProgress,
+    };
+
+    // 1. Custom external video/media provider hook (if registered)
+    if (externalProvider && externalProvider.isAvailable()) {
+      const extResult = await externalProvider.upload(providerCtx);
+      throwIfCancelledOrTimedOut();
+      return {
+        url: extResult.url,
+        storageType: extResult.storageType,
+        fileName: extResult.fileName,
+        sizeBytes: extResult.sizeBytes,
+        mimeType: extResult.mimeType,
+      };
+    }
+
+    // 2. Supabase Storage provider (automatic TUS resumable chunking > 6 MB + XHR single upload <= 6 MB)
     let supabaseFailureReason: string | null = null;
-    if (isSupabaseConfigured()) {
-      const sbConfig = validateSupabaseConfig();
-      const bucketName = 'posts';
+    if (supabaseStorageProvider.isAvailable()) {
       try {
-        if (typeof XMLHttpRequest !== 'undefined' && sbConfig) {
-          const authToken = await getClientAuthToken().catch(() => null);
-          const encodedPath = uniquePath.split('/').map(encodeURIComponent).join('/');
-          const uploadEndpoint = `${sbConfig.url}/storage/v1/object/${bucketName}/${encodedPath}`;
-
-          const xhrRes = await sendXhrUpload({
-            url: uploadEndpoint,
-            method: 'POST',
-            headers: {
-              apikey: sbConfig.key,
-              Authorization: `Bearer ${authToken || sbConfig.key}`,
-              'x-upsert': 'true',
-              'cache-control': '3600',
-              'Content-Type': mimeType,
-            },
-            body: blob,
-            signal: requestController.signal,
-            totalBytes: blob.size,
-            onProgress: options.onProgress,
-            progressBasePercent: 5,
-            progressMaxPercent: 95,
-          });
-
-          throwIfCancelledOrTimedOut();
-
-          if (xhrRes.status >= 200 && xhrRes.status < 300) {
-            const { data: publicUrlData } = (supabase as any).storage
-              .from(bucketName)
-              .getPublicUrl(uniquePath);
-            const resolvedUrl =
-              publicUrlData?.publicUrl ||
-              `${sbConfig.url}/storage/v1/object/public/${bucketName}/${encodedPath}`;
-
-            options.onProgress?.({
-              stage: 'done',
-              percent: 100,
-              loadedBytes: blob.size,
-              totalBytes: blob.size,
-            });
-
-            return {
-              url: resolvedUrl,
-              storageType: 'supabase',
-              fileName: sanitizedFileName,
-              sizeBytes: blob.size,
-              mimeType,
-            };
-          } else {
-            let parsedMsg = '';
-            try {
-              const errBody = JSON.parse(xhrRes.responseText || '{}');
-              parsedMsg = errBody?.message || errBody?.error || '';
-            } catch {}
-            supabaseFailureReason = parsedMsg || `Cloud storage HTTP ${xhrRes.status}`;
-            console.warn('[StorageService] Supabase XHR upload status:', xhrRes.status, supabaseFailureReason);
-          }
-        } else {
-          let abortHandler: () => void;
-          const abortPromise = new Promise<never>((_, reject) => {
-            abortHandler = () => {
-              reject(
-                options.signal?.aborted
-                  ? createAbortError()
-                  : new Error('Upload timed out because the connection stalled. Please retry.')
-              );
-            };
-            requestController.signal.addEventListener('abort', abortHandler, { once: true });
-          });
-
-          let uploadResult: any;
-          try {
-            options.onProgress?.({
-              stage: 'uploading',
-              percent: 15,
-              loadedBytes: 0,
-              totalBytes: blob.size,
-            });
-            uploadResult = await Promise.race([
-              (supabase as any).storage.from(bucketName).upload(uniquePath, blob, {
-                contentType: mimeType,
-                upsert: true,
-                cacheControl: '3600',
-              }),
-              abortPromise,
-            ]);
-          } finally {
-            if (abortHandler!) {
-              requestController.signal.removeEventListener('abort', abortHandler);
-            }
-          }
-
-          throwIfCancelledOrTimedOut();
-
-          const { data, error } = uploadResult || {};
-          if (!error && data?.path) {
-            const { data: publicUrlData } = (supabase as any).storage
-              .from(bucketName)
-              .getPublicUrl(data.path);
-
-            if (publicUrlData?.publicUrl) {
-              options.onProgress?.({
-                stage: 'done',
-                percent: 100,
-                loadedBytes: blob.size,
-                totalBytes: blob.size,
-              });
-              return {
-                url: publicUrlData.publicUrl,
-                storageType: 'supabase',
-                fileName: sanitizedFileName,
-                sizeBytes: blob.size,
-                mimeType,
-              };
-            }
-          } else if (error) {
-            supabaseFailureReason = error?.message || 'Cloud storage upload rejected';
-            console.warn('[StorageService] Supabase upload error:', supabaseFailureReason);
-          }
-        }
+        const sbResult = await supabaseStorageProvider.upload(providerCtx);
+        throwIfCancelledOrTimedOut();
+        return {
+          url: sbResult.url,
+          storageType: 'supabase',
+          fileName: sbResult.fileName,
+          sizeBytes: sbResult.sizeBytes,
+          mimeType: sbResult.mimeType,
+        };
       } catch (sbErr: any) {
         throwIfCancelledOrTimedOut();
         if (sbErr?.name === 'AbortError') {
           throw sbErr;
         }
         supabaseFailureReason = sbErr?.message || 'Cloud storage upload exception';
-        console.warn('[StorageService] Supabase upload exception, falling back to server:', sbErr);
+        console.warn('[StorageService] Supabase upload error:', supabaseFailureReason);
       }
     }
 
     throwIfCancelledOrTimedOut();
 
-    // 2. Fallback to Server Storage via /api/storage/upload
+    // 3. Server Storage fallback via /api/storage/upload (up to 35 MB)
     if (blob.size > MAX_SERVER_UPLOAD_BYTES) {
       const mb = (blob.size / (1024 * 1024)).toFixed(1);
       throw new Error(
         supabaseFailureReason
-          ? `Cloud upload failed (${supabaseFailureReason}) and file (${mb} MB) exceeds the 35 MB server fallback limit.`
+          ? `${supabaseFailureReason} (Also exceeds the 35 MB server fallback limit at ${mb} MB.)`
           : `Video size (${mb} MB) exceeds the 35 MB server upload limit. Please select a smaller clip.`
       );
     }
 
-    options.onProgress?.({
-      stage: 'preparing',
-      percent: 4,
-      loadedBytes: 0,
-      totalBytes: blob.size,
-    });
-
-    const base64Data = isDataUrl
-      ? (source as string)
-      : await readBlobAsDataUrl(blob, requestController.signal, (loaded, total) => {
-          const pct = total > 0 ? Math.min(18, Math.max(4, Math.round(4 + (loaded / total) * 14))) : 10;
-          options.onProgress?.({
-            stage: 'preparing',
-            percent: pct,
-            loadedBytes: loaded,
-            totalBytes: total,
-          });
-        });
-
-    throwIfCancelledOrTimedOut();
-
-    const token = await getClientAuthToken().catch(() => null);
-    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-    if (token) {
-      headers['Authorization'] = `Bearer ${token}`;
-    }
-
-    const bodyPayload = JSON.stringify({
-      fileBase64: base64Data,
-      fileName: sanitizedFileName,
-      mimeType,
-      type: determinedType,
-      visibility: options.visibility || null,
-    });
-
-    let serverStatus = 0;
-    let serverResponseJson: any = {};
-
-    if (typeof XMLHttpRequest !== 'undefined') {
-      const xhrRes = await sendXhrUpload({
-        url: '/api/storage/upload',
-        method: 'POST',
-        headers,
-        body: bodyPayload,
-        signal: requestController.signal,
-        totalBytes: blob.size,
-        onProgress: options.onProgress,
-        progressBasePercent: 20,
-        progressMaxPercent: 95,
-      });
-      serverStatus = xhrRes.status;
-      try {
-        serverResponseJson = JSON.parse(xhrRes.responseText || '{}');
-      } catch {
-        serverResponseJson = {};
-      }
-    } else {
-      options.onProgress?.({
-        stage: 'uploading',
-        percent: 30,
-        loadedBytes: 0,
-        totalBytes: blob.size,
-      });
-      const response = await fetch('/api/storage/upload', {
-        method: 'POST',
-        headers,
-        signal: requestController.signal,
-        body: bodyPayload,
-      });
-      serverStatus = response.status;
-      serverResponseJson = await response.json().catch(() => ({}));
-    }
-
-    throwIfCancelledOrTimedOut();
-
-    if (serverStatus >= 200 && serverStatus < 300 && serverResponseJson?.url) {
-      options.onProgress?.({
-        stage: 'done',
-        percent: 100,
-        loadedBytes: blob.size,
-        totalBytes: blob.size,
-      });
+    try {
+      const srvResult = await serverLocalStorageProvider.upload(providerCtx);
+      throwIfCancelledOrTimedOut();
       return {
-        url: serverResponseJson.url,
+        url: srvResult.url,
         storageType: 'server',
-        fileName: sanitizedFileName,
-        sizeBytes: blob.size,
-        mimeType: serverResponseJson.mimeType || mimeType,
+        fileName: srvResult.fileName,
+        sizeBytes: srvResult.sizeBytes,
+        mimeType: srvResult.mimeType,
       };
+    } catch (srvErr: any) {
+      throwIfCancelledOrTimedOut();
+      if (srvErr?.name === 'AbortError') {
+        throw srvErr;
+      }
+      if (supabaseFailureReason && !String(srvErr?.message || '').includes(supabaseFailureReason)) {
+        throw new Error(`${srvErr?.message || 'Upload failed'} (Cloud: ${supabaseFailureReason})`);
+      }
+      throw srvErr;
     }
-
-    const srvMessage = serverResponseJson?.error;
-    if (serverStatus === 401 || serverStatus === 403) {
-      throw new Error(
-        srvMessage || 'Authentication is required to upload videos. Please sign in and retry.'
-      );
-    }
-    if (serverStatus === 413) {
-      throw new Error(
-        srvMessage || 'Video file is too large for server upload (maximum 35 MB).'
-      );
-    }
-    if (serverStatus === 415) {
-      throw new Error(
-        srvMessage || 'Unsupported video format. Please upload a valid MP4 or WebM video.'
-      );
-    }
-    if (srvMessage) {
-      throw new Error(`Upload failed: ${srvMessage}`);
-    }
-
-    throw new Error(
-      supabaseFailureReason
-        ? `Upload failed (${supabaseFailureReason}). Please check your connection and retry.`
-        : 'Upload failed: Unable to persist media to cloud or server storage. Please check your connection and authentication status.'
-    );
   } catch (err: any) {
     if (options.signal?.aborted) {
       throw createAbortError();

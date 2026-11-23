@@ -22,6 +22,9 @@ import {
   Minimize2,
   AlertCircle,
   RotateCw,
+  RotateCcw,
+  Loader2,
+  CheckCircle2,
   Globe,
   Users,
   Lock,
@@ -30,11 +33,25 @@ import { CommunityPost, PostAudience, UserProfile, VideoSeriesMeta } from '../ty
 import { AudioTrack } from '../types/audio';
 import { normalizeDefaultPostAudience } from '../utils/privacyPolicy';
 import { getPages, getGroups } from '../utils/socialStore';
-import { recordTrackUsage, verifyTrackSelectionAllowed } from '../utils/audioStore';
+import {
+  createOriginalSoundRecord,
+  recordTrackUsage,
+  verifyTrackSelectionAllowed,
+} from '../utils/audioStore';
 import { generateAICaptionAndHashtags, refineTextWithAI } from '../services/aiAssistantService';
 import { saveMediaItem, fileToBase64 } from '../utils/mediaStorage';
 import { compressImageDataUrl } from '../utils/storageUtils';
-import { uploadMediaItem, validateAndPrepareVideoFile } from '../services/storageService';
+import {
+  detectVideoMimeFromBytes,
+  readBlobHeaderBytes,
+  uploadMediaItem,
+  UploadProgressInfo,
+} from '../services/storageService';
+import {
+  prepareVideoForUpload,
+  VideoQualityMode,
+} from '../services/videoPreparationService';
+import { getPreferredTranslationLanguage } from '../utils/translationCache';
 import {
   fetchCreatorVideoSeries,
   createCreatorVideoSeries,
@@ -54,6 +71,7 @@ interface CreatePostModalProps {
   initialVideoSrc?: string;
   initialAudioTrack?: AudioTrack | null;
   onOpenAiEditor?: () => void;
+  qualityMode?: VideoQualityMode;
 }
 
 export const TEXT_GRADIENTS = [
@@ -73,6 +91,7 @@ export const CreatePostModal: React.FC<CreatePostModalProps> = ({
   initialVideoSrc,
   initialAudioTrack,
   onOpenAiEditor,
+  qualityMode = 'auto' as VideoQualityMode,
 }) => {
   const [postMode, setPostMode] = useState<'text' | 'media'>('text');
   const [mediaType, setMediaType] = useState<'image' | 'video'>('image');
@@ -81,6 +100,7 @@ export const CreatePostModal: React.FC<CreatePostModalProps> = ({
   const [selectedGradient, setSelectedGradient] = useState('none');
   const [mediaGallery, setMediaGallery] = useState<string[]>([]);
   const [videoSrc, setVideoSrc] = useState<string | undefined>(undefined);
+  const [videoDuration, setVideoDuration] = useState<number>(0);
   const [videoTitle, setVideoTitle] = useState('');
   const [videoThumbnail, setVideoThumbnail] = useState<string | undefined>(undefined);
   const [selectedIdentity, setSelectedIdentity] = useState('personal');
@@ -90,6 +110,7 @@ export const CreatePostModal: React.FC<CreatePostModalProps> = ({
   const [stylePreset, setStylePreset] = useState('Cyberpunk 2088');
   const [isFullscreen, setIsFullscreen] = useState(true);
   const [selectedAudioTrack, setSelectedAudioTrack] = useState<AudioTrack | null>(null);
+  const [allowOriginalAudioReuse, setAllowOriginalAudioReuse] = useState(false);
   const [isAudioPickerOpen, setIsAudioPickerOpen] = useState(false);
   const [isLicenseModalOpen, setIsLicenseModalOpen] = useState(false);
 
@@ -116,6 +137,13 @@ export const CreatePostModal: React.FC<CreatePostModalProps> = ({
   const [validationError, setValidationError] = useState<string | null>(null);
   const [isPublishing, setIsPublishing] = useState(false);
   const [uploadProgress, setUploadProgress] = useState<string | null>(null);
+  const [uploadedVideoUrl, setUploadedVideoUrl] = useState<string | null>(null);
+  const [videoUploadPhase, setVideoUploadPhase] = useState<
+    'idle' | 'validating' | 'uploading' | 'processing' | 'ready' | 'error'
+  >('idle');
+  const [videoUploadPercent, setVideoUploadPercent] = useState(0);
+  const [videoUploadStageLabel, setVideoUploadStageLabel] = useState('');
+  const [videoUploadError, setVideoUploadError] = useState<string | null>(null);
   const [hasVideoPreviewError, setHasVideoPreviewError] = useState(false);
   const [videoPreviewErrorDetails, setVideoPreviewErrorDetails] = useState<{
     code?: number;
@@ -123,7 +151,10 @@ export const CreatePostModal: React.FC<CreatePostModalProps> = ({
   } | null>(null);
 
   // Selected Video Original File and Metadata
+  const rawVideoSourceFileRef = useRef<File | null>(null);
   const selectedVideoFileRef = useRef<File | null>(null);
+  const videoUploadInFlightRef = useRef<boolean>(false);
+  const activeVideoUploadIdRef = useRef<number>(0);
   const [selectedVideoMetadata, setSelectedVideoMetadata] = useState<{
     name: string;
     size: number;
@@ -158,11 +189,32 @@ export const CreatePostModal: React.FC<CreatePostModalProps> = ({
         setPostMode('media');
         setMediaType('video');
         setVideoSrc(initialVideoSrc);
+        setUploadedVideoUrl(
+          !initialVideoSrc.startsWith('blob:') && !initialVideoSrc.startsWith('data:')
+            ? initialVideoSrc
+            : null
+        );
+        setVideoUploadPhase('ready');
+        setVideoUploadPercent(100);
+        setVideoUploadStageLabel('Video ready');
         setVideoTitle('Edited Video');
+      } else if (initialAudioTrack) {
+        setPostMode('media');
+        setMediaType('video');
+        setVideoSrc(undefined);
+        setUploadedVideoUrl(null);
+        setVideoUploadPhase('idle');
+        setVideoUploadPercent(0);
+        setVideoUploadStageLabel('');
+        setVideoTitle('');
       } else {
         setPostMode('text');
         setMediaType('image');
         setVideoSrc(undefined);
+        setUploadedVideoUrl(null);
+        setVideoUploadPhase('idle');
+        setVideoUploadPercent(0);
+        setVideoUploadStageLabel('');
         setVideoTitle('');
       }
 
@@ -180,6 +232,7 @@ export const CreatePostModal: React.FC<CreatePostModalProps> = ({
         setSelectedAudioTrack(null);
       }
 
+      setAllowOriginalAudioReuse(false);
       setCaption('');
       setPrompt('');
       setSelectedGradient('none');
@@ -187,11 +240,15 @@ export const CreatePostModal: React.FC<CreatePostModalProps> = ({
       setMediaGallery([]);
       setVideoThumbnail(undefined);
       setValidationError(null);
+      setVideoUploadError(null);
       setIsPublishing(false);
       setUploadProgress(null);
       setHasVideoPreviewError(false);
       setVideoPreviewErrorDetails(null);
+      setVideoDuration(0);
+      rawVideoSourceFileRef.current = null;
       selectedVideoFileRef.current = null;
+      videoUploadInFlightRef.current = false;
       setSelectedVideoMetadata(null);
       isSubmittingRef.current = false;
       setIsSeriesEnabled(false);
@@ -244,6 +301,7 @@ export const CreatePostModal: React.FC<CreatePostModalProps> = ({
     setIsPublishing(false);
     setUploadProgress(null);
     setVideoSrc(undefined);
+    setVideoDuration(0);
     setVideoTitle('');
     setVideoThumbnail(undefined);
     setMediaGallery([]);
@@ -251,6 +309,7 @@ export const CreatePostModal: React.FC<CreatePostModalProps> = ({
     setPrompt('');
     setHasVideoPreviewError(false);
     setVideoPreviewErrorDetails(null);
+    rawVideoSourceFileRef.current = null;
     selectedVideoFileRef.current = null;
     setSelectedVideoMetadata(null);
     setIsSeriesEnabled(false);
@@ -267,65 +326,256 @@ export const CreatePostModal: React.FC<CreatePostModalProps> = ({
   const pages = getPages();
   const groups = getGroups();
 
-  const handleMediaUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const files = e.target.files;
-    if (!files || files.length === 0) return;
+  const runPostVideoUpload = async (fileToUpload: File) => {
+    if (videoUploadInFlightRef.current) return;
+    const isBn = getPreferredTranslationLanguage() === 'bn';
+    const uploadToken = ++activeVideoUploadIdRef.current;
+    videoUploadInFlightRef.current = true;
+    const controller = new AbortController();
+    uploadAbortControllerRef.current = controller;
+
     setValidationError(null);
+    setVideoUploadError(null);
+    setUploadedVideoUrl(null);
+    setVideoUploadPhase('uploading');
+    setVideoUploadPercent(5);
+    setVideoUploadStageLabel(isBn ? 'ভিডিও আপলোড হচ্ছে...' : 'Uploading video...');
+
+    try {
+      const result = await uploadMediaItem(fileToUpload, {
+        userId: userProfile?.id,
+        type: 'video',
+        fileName: fileToUpload.name,
+        signal: controller.signal,
+        visibility,
+        onProgress: (info: UploadProgressInfo) => {
+          if (activeVideoUploadIdRef.current !== uploadToken) return;
+          if (info.stage === 'preparing') {
+            setVideoUploadPhase('uploading');
+            setVideoUploadPercent(info.percent);
+            setVideoUploadStageLabel(
+              isBn
+                ? `আপলোডের জন্য প্রস্তুত হচ্ছে... ${info.percent}%`
+                : `Preparing video... ${info.percent}%`
+            );
+          } else if (info.stage === 'uploading') {
+            setVideoUploadPhase('uploading');
+            setVideoUploadPercent(info.percent);
+            setVideoUploadStageLabel(
+              isBn
+                ? `ভিডিও আপলোড হচ্ছে... ${info.percent}%`
+                : `Uploading video... ${info.percent}%`
+            );
+          } else if (info.stage === 'processing') {
+            setVideoUploadPhase('processing');
+            setVideoUploadPercent(info.percent);
+            setVideoUploadStageLabel(isBn ? 'ভিডিও প্রক্রিয়াকরণ হচ্ছে...' : 'Processing video...');
+          } else if (info.stage === 'done') {
+            setVideoUploadPhase('ready');
+            setVideoUploadPercent(100);
+            setVideoUploadStageLabel(isBn ? 'ভিডিও আপলোডের জন্য প্রস্তুত' : 'Video uploaded and ready');
+          }
+        },
+      });
+
+      if (activeVideoUploadIdRef.current !== uploadToken) return;
+      if (!result?.url || result.url.startsWith('blob:') || result.url.startsWith('data:')) {
+        throw new Error('Upload finished without a permanent video URL. Please retry upload.');
+      }
+
+      setUploadedVideoUrl(result.url);
+      setVideoUploadPhase('ready');
+      setVideoUploadPercent(100);
+      setVideoUploadStageLabel(isBn ? 'ভিডিও আপলোডের জন্য প্রস্তুত' : 'Video uploaded and ready');
+    } catch (err: any) {
+      if (activeVideoUploadIdRef.current !== uploadToken) return;
+      if (err?.name === 'AbortError' || controller.signal.aborted) {
+        setVideoUploadPhase('idle');
+        setVideoUploadPercent(0);
+        setVideoUploadStageLabel('');
+        return;
+      }
+      setVideoUploadPhase('error');
+      setVideoUploadError(
+        err?.message ||
+          (isBn
+            ? 'ভিডিও আপলোড ব্যর্থ হয়েছে। সংযোগ যাচাই করে আবার চেষ্টা করুন।'
+            : 'Video upload failed. Please check your connection and retry.')
+      );
+    } finally {
+      if (activeVideoUploadIdRef.current === uploadToken) {
+        videoUploadInFlightRef.current = false;
+        if (uploadAbortControllerRef.current === controller) {
+          uploadAbortControllerRef.current = null;
+        }
+      }
+    }
+  };
+
+  const prepareAndUploadPostVideo = async (file: File) => {
+    if (videoUploadInFlightRef.current) return;
+    const isBn = getPreferredTranslationLanguage() === 'bn';
+    const prepToken = ++activeVideoUploadIdRef.current;
+    const prepController = new AbortController();
+    uploadAbortControllerRef.current = prepController;
+
+    rawVideoSourceFileRef.current = file;
+    selectedVideoFileRef.current = null;
+    setMediaType('video');
+    setPostMode('media');
+    setMediaGallery([]);
+    setUploadedVideoUrl(null);
+    setVideoUploadError(null);
+    setValidationError(null);
+    setVideoUploadPhase('validating');
+    setVideoUploadPercent(4);
+    setVideoUploadStageLabel(isBn ? 'ভিডিও যাচাই করা হচ্ছে...' : 'Checking video...');
+
+    let preparedFile = file;
+    let preparedMime = file.type || 'video/mp4';
+
+    try {
+      const prepared = await prepareVideoForUpload(file, {
+        qualityMode,
+        signal: prepController.signal,
+        onProgress: (info) => {
+          if (activeVideoUploadIdRef.current !== prepToken) return;
+          setVideoUploadPhase('validating');
+          setVideoUploadPercent(info.percent);
+          setVideoUploadStageLabel(info.label);
+        },
+      });
+      if (activeVideoUploadIdRef.current !== prepToken || prepController.signal.aborted) {
+        return;
+      }
+      preparedFile = prepared.uploadFile;
+      preparedMime = prepared.mimeType;
+      if (prepared.inspection?.durationSeconds > 0 && Number.isFinite(prepared.inspection.durationSeconds)) {
+        setVideoDuration(Math.max(1, Math.round(prepared.inspection.durationSeconds)));
+      } else {
+        setVideoDuration(0);
+      }
+    } catch (valErr: any) {
+      if (activeVideoUploadIdRef.current !== prepToken) return;
+      if (valErr?.name === 'AbortError' || prepController.signal.aborted) {
+        setVideoUploadPhase('idle');
+        setVideoUploadPercent(0);
+        setVideoUploadStageLabel('');
+        return;
+      }
+      setVideoUploadPhase('error');
+      setVideoUploadPercent(0);
+      setVideoUploadStageLabel('');
+      const msg =
+        valErr?.message ||
+        (isBn ? 'নির্বাচিত ভিডিও ফরম্যাট বা আকার সমর্থিত নয়।' : 'Selected video format or size is not supported.');
+      setVideoUploadError(msg);
+      setValidationError(msg);
+      return;
+    } finally {
+      if (uploadAbortControllerRef.current === prepController) {
+        uploadAbortControllerRef.current = null;
+      }
+    }
+
+    // Revoke prior blob URL to prevent memory leaks while ensuring preview reliability
+    if (videoBlobUrlRef.current && videoBlobUrlRef.current.startsWith('blob:')) {
+      try {
+        URL.revokeObjectURL(videoBlobUrlRef.current);
+      } catch {}
+    }
+    const blobUrl = URL.createObjectURL(preparedFile);
+    videoBlobUrlRef.current = blobUrl;
+    selectedVideoFileRef.current = preparedFile;
+    setSelectedVideoMetadata({
+      name: preparedFile.name,
+      size: preparedFile.size,
+      type: preparedMime,
+    });
+    setVideoSrc(blobUrl);
+    // Reset preview error states whenever a new video is selected
+    setHasVideoPreviewError(false);
+    setVideoPreviewErrorDetails(null);
+
+    if (!videoTitle.trim()) {
+      const cleanName = preparedFile.name.replace(/\.[^/.]+$/, '');
+      setVideoTitle(cleanName);
+    }
+
+    saveMediaItem({
+      userId: userProfile.id,
+      type: 'video',
+      dataUrl: blobUrl,
+      name: preparedFile.name,
+      sizeBytes: preparedFile.size,
+      mimeType: preparedMime,
+    }).catch(() => {});
+
+    await runPostVideoUpload(preparedFile);
+  };
+
+  const handleRetryPostVideoUpload = () => {
+    if (videoUploadInFlightRef.current) return;
+    if (selectedVideoFileRef.current) {
+      runPostVideoUpload(selectedVideoFileRef.current);
+      return;
+    }
+    if (rawVideoSourceFileRef.current) {
+      prepareAndUploadPostVideo(rawVideoSourceFileRef.current);
+    }
+  };
+
+  const handleCancelPostVideoUpload = () => {
+    activeVideoUploadIdRef.current += 1;
+    videoUploadInFlightRef.current = false;
+    if (uploadAbortControllerRef.current) {
+      try {
+        uploadAbortControllerRef.current.abort();
+      } catch {}
+      uploadAbortControllerRef.current = null;
+    }
+    handleRemoveVideo();
+  };
+
+  const handleMediaUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = e.target.files ? Array.from(e.target.files) : [];
+    // Always reset input AFTER snapshotting live FileList so re-picking the same file works cleanly
+    e.target.value = '';
+    if (files.length === 0) return;
+    setValidationError(null);
+    setVideoUploadError(null);
 
     for (let i = 0; i < files.length; i++) {
       const file = files[i];
-      const isVideo =
-        file.type.startsWith('video') ||
+      const normalizedType = (file.type || '').toLowerCase();
+      let isVideo =
+        normalizedType.startsWith('video') ||
         /\.(mp4|webm|mov|m4v|3gp|3g2|ogv|ogg|mkv|avi|wmv|flv)$/i.test(file.name);
 
-      if (isVideo) {
-        let preparedFile = file;
-        let preparedMime = file.type || 'video/mp4';
+      // Android gallery URIs often supply file.type === '' or 'application/octet-stream' with extensionless names
+      if (!isVideo && (!normalizedType || normalizedType === 'application/octet-stream') && !/\.(jpe?g|png|gif|webp|bmp|heic|heif|svg)$/i.test(file.name)) {
         try {
-          const prepared = await validateAndPrepareVideoFile(file);
-          preparedFile = prepared.file;
-          preparedMime = prepared.mimeType;
-        } catch (valErr: any) {
-          setValidationError(valErr?.message || 'Selected video format or size is not supported.');
-          break;
+          const headerBytes = await readBlobHeaderBytes(file, 64);
+          const sniffed = detectVideoMimeFromBytes(headerBytes);
+          if (sniffed && !sniffed.isNonVideoSignature) {
+            isVideo = true;
+          }
+        } catch {
+          // fall through to standard handling
         }
+      }
 
-        setMediaType('video');
-        setPostMode('media');
-        setMediaGallery([]);
-
-        // Revoke prior blob URL to prevent memory leaks while ensuring preview reliability
-        if (videoBlobUrlRef.current && videoBlobUrlRef.current.startsWith('blob:')) {
+      if (isVideo) {
+        if (uploadAbortControllerRef.current) {
+          activeVideoUploadIdRef.current += 1;
+          videoUploadInFlightRef.current = false;
           try {
-            URL.revokeObjectURL(videoBlobUrlRef.current);
+            uploadAbortControllerRef.current.abort();
           } catch {}
-        }
-        const blobUrl = URL.createObjectURL(preparedFile);
-        videoBlobUrlRef.current = blobUrl;
-        selectedVideoFileRef.current = preparedFile;
-        setSelectedVideoMetadata({
-          name: preparedFile.name,
-          size: preparedFile.size,
-          type: preparedMime,
-        });
-        setVideoSrc(blobUrl);
-        // Reset preview error states whenever a new video is selected
-        setHasVideoPreviewError(false);
-        setVideoPreviewErrorDetails(null);
-
-        if (!videoTitle.trim()) {
-          const cleanName = preparedFile.name.replace(/\.[^/.]+$/, '');
-          setVideoTitle(cleanName);
+          uploadAbortControllerRef.current = null;
         }
 
-        saveMediaItem({
-          userId: userProfile.id,
-          type: 'video',
-          dataUrl: blobUrl,
-          name: preparedFile.name,
-          sizeBytes: preparedFile.size,
-          mimeType: preparedMime,
-        }).catch(() => {});
+        await prepareAndUploadPostVideo(file);
         break; // Only 1 video per post
       } else {
         const rawBase64 = await fileToBase64(file);
@@ -353,6 +603,7 @@ export const CreatePostModal: React.FC<CreatePostModalProps> = ({
         setVideoPreviewErrorDetails(null);
         setMediaType('image');
         setVideoSrc(undefined);
+        setVideoDuration(0);
         setVideoTitle('');
         setVideoThumbnail(undefined);
         setMediaGallery((prev) => [...prev, base64]);
@@ -379,18 +630,33 @@ export const CreatePostModal: React.FC<CreatePostModalProps> = ({
   };
 
   const handleRemoveVideo = () => {
+    activeVideoUploadIdRef.current += 1;
+    videoUploadInFlightRef.current = false;
+    if (uploadAbortControllerRef.current) {
+      try {
+        uploadAbortControllerRef.current.abort();
+      } catch {}
+      uploadAbortControllerRef.current = null;
+    }
     setValidationError(null);
+    setVideoUploadError(null);
+    setVideoUploadPhase('idle');
+    setVideoUploadPercent(0);
+    setVideoUploadStageLabel('');
+    setUploadedVideoUrl(null);
     if (videoBlobUrlRef.current && videoBlobUrlRef.current.startsWith('blob:')) {
       try {
         URL.revokeObjectURL(videoBlobUrlRef.current);
       } catch {}
       videoBlobUrlRef.current = null;
     }
+    rawVideoSourceFileRef.current = null;
     selectedVideoFileRef.current = null;
     setSelectedVideoMetadata(null);
     setHasVideoPreviewError(false);
     setVideoPreviewErrorDetails(null);
     setVideoSrc(undefined);
+    setVideoDuration(0);
     setVideoTitle('');
     setVideoThumbnail(undefined);
     if (mediaGallery.length === 0) {
@@ -407,11 +673,13 @@ export const CreatePostModal: React.FC<CreatePostModalProps> = ({
       } catch {}
       videoBlobUrlRef.current = null;
     }
+    rawVideoSourceFileRef.current = null;
     selectedVideoFileRef.current = null;
     setSelectedVideoMetadata(null);
     setHasVideoPreviewError(false);
     setVideoPreviewErrorDetails(null);
     setVideoSrc(undefined);
+    setVideoDuration(0);
     setVideoTitle('');
     setVideoThumbnail(undefined);
     setPostMode('text');
@@ -476,6 +744,22 @@ export const CreatePostModal: React.FC<CreatePostModalProps> = ({
     }
   };
 
+  const handlePostVideoMetadata = (e: React.SyntheticEvent<HTMLVideoElement>) => {
+    const video = e.currentTarget;
+    let d = video.duration;
+    if (!Number.isFinite(d) || isNaN(d) || d <= 0) {
+      if (video.seekable && video.seekable.length > 0) {
+        try {
+          const sEnd = video.seekable.end(video.seekable.length - 1);
+          if (Number.isFinite(sEnd) && sEnd > 0) d = sEnd;
+        } catch {}
+      }
+    }
+    if (Number.isFinite(d) && !isNaN(d) && d > 0) {
+      setVideoDuration(Math.max(1, Math.round(d)));
+    }
+  };
+
   /**
    * Diagnostic video preview error handler.
    * Captures error code and message from HTMLMediaElement before UI state transition.
@@ -512,6 +796,22 @@ export const CreatePostModal: React.FC<CreatePostModalProps> = ({
   const handleSubmit = async () => {
     if (isPublishing || isSubmittingRef.current) return;
     setValidationError(null);
+
+    if (
+      videoUploadPhase === 'validating' ||
+      videoUploadPhase === 'uploading' ||
+      videoUploadPhase === 'processing'
+    ) {
+      setValidationError('Video upload is still in progress. Please wait for it to finish or cancel upload.');
+      return;
+    }
+
+    if (videoUploadPhase === 'error' && !uploadedVideoUrl && !initialVideoSrc) {
+      setValidationError(
+        videoUploadError || 'Video upload did not complete. Tap Retry Upload before publishing.'
+      );
+      return;
+    }
 
     // Validation 1: Video Post must have a video title
     if (videoSrc && !videoTitle.trim()) {
@@ -560,7 +860,6 @@ export const CreatePostModal: React.FC<CreatePostModalProps> = ({
         );
         return;
       }
-      recordTrackUsage(selectedAudioTrack.id);
     }
 
     const effectivePrompt = videoSrc
@@ -569,7 +868,13 @@ export const CreatePostModal: React.FC<CreatePostModalProps> = ({
 
     isSubmittingRef.current = true;
     setIsPublishing(true);
-    setUploadProgress(videoSrc ? 'Uploading video to secure storage...' : 'Publishing post to feed...');
+    setUploadProgress(
+      uploadedVideoUrl
+        ? 'Attaching uploaded video & publishing post...'
+        : videoSrc
+        ? 'Uploading video to secure storage...'
+        : 'Publishing post to feed...'
+    );
 
     // Adaptive network timeout: 180 seconds rather than blind 28s interruption
     let isFinished = false;
@@ -582,12 +887,16 @@ export const CreatePostModal: React.FC<CreatePostModalProps> = ({
     }, 180000);
 
     try {
-      let permanentVideoUrl = videoSrc;
+      let permanentVideoUrl = uploadedVideoUrl || videoSrc;
 
       // Ensure video is persistently uploaded BEFORE post is published
       // Never allow an ephemeral 'blob:' URL to be stored as a published post URL
-      // Use the preserved native File if available to ensure accurate MIME type and binary stream
-      if (videoSrc && (videoSrc.startsWith('blob:') || videoSrc.startsWith('data:'))) {
+      // Reuse uploadedVideoUrl when eager upload already succeeded so publish retries never force re-upload!
+      if (
+        !uploadedVideoUrl &&
+        videoSrc &&
+        (videoSrc.startsWith('blob:') || videoSrc.startsWith('data:'))
+      ) {
         setUploadProgress('Uploading video to permanent storage...');
         const mediaSourceToUpload = selectedVideoFileRef.current || videoSrc;
         const uploadResult = await uploadMediaItem(mediaSourceToUpload, {
@@ -595,6 +904,7 @@ export const CreatePostModal: React.FC<CreatePostModalProps> = ({
           type: 'video',
           fileName: selectedVideoMetadata?.name || `${videoTitle.trim() || 'video'}.mp4`,
           signal: abortController.signal,
+          visibility,
         });
 
         // Guard against late upload completion if operation was aborted or cancelled
@@ -606,6 +916,7 @@ export const CreatePostModal: React.FC<CreatePostModalProps> = ({
           throw new Error('Upload failed: Could not persist video to permanent storage. Post was not published to prevent broken media.');
         }
         permanentVideoUrl = uploadResult.url;
+        setUploadedVideoUrl(uploadResult.url);
       }
 
       // Guard: do not publish if aborted while upload was completing
@@ -668,6 +979,24 @@ export const CreatePostModal: React.FC<CreatePostModalProps> = ({
         }
       }
 
+      // Resolve canonical AudioTrack (reused track OR original video track reference without re-upload)
+      const tempPostId = `post_${Date.now()}`;
+      let resolvedAudioTrack: AudioTrack | undefined = selectedAudioTrack || undefined;
+      const shouldRecordUsageAfterPublish = Boolean(selectedAudioTrack);
+      if (!resolvedAudioTrack && permanentVideoUrl) {
+        resolvedAudioTrack =
+          createOriginalSoundRecord({
+            userId: userProfile.id,
+            username: userProfile.username,
+            userAvatar: userProfile.avatar,
+            reelId: tempPostId,
+            videoSrc: permanentVideoUrl,
+            duration: videoDuration > 0 ? videoDuration : 0,
+            title: `Original sound — @${userProfile.username.replace('@', '')}`,
+            allowReuse: allowOriginalAudioReuse,
+          }) || undefined;
+      }
+
       await onPostCreated({
         author: {
           id: userProfile.id,
@@ -695,10 +1024,14 @@ export const CreatePostModal: React.FC<CreatePostModalProps> = ({
         videoSrc: permanentVideoUrl || undefined,
         textBackgroundPreset: postMode === 'text' && selectedGradient !== 'none' ? selectedGradient : undefined,
         postType: postMode === 'text' ? 'text' : 'media',
-        audioTrack: selectedAudioTrack || undefined,
+        audioTrack: resolvedAudioTrack,
         tags: aiGeneratedTags.length > 0 ? aiGeneratedTags : ['MetfaAI', 'SocialFirst'],
         feedType: 'for_you',
       });
+
+      if (shouldRecordUsageAfterPublish && resolvedAudioTrack) {
+        recordTrackUsage(resolvedAudioTrack.id);
+      }
 
       isFinished = true;
       clearTimeout(publishTimeout);
@@ -714,11 +1047,18 @@ export const CreatePostModal: React.FC<CreatePostModalProps> = ({
       }
 
       // Successful publish -> reset and close cleanly
+      rawVideoSourceFileRef.current = null;
       selectedVideoFileRef.current = null;
       setSelectedVideoMetadata(null);
+      setUploadedVideoUrl(null);
+      setVideoUploadPhase('idle');
+      setVideoUploadPercent(0);
+      setVideoUploadStageLabel('');
+      setVideoUploadError(null);
       setHasVideoPreviewError(false);
       setVideoPreviewErrorDetails(null);
       setVideoSrc(undefined);
+      setVideoDuration(0);
       setVideoTitle('');
       setVideoThumbnail(undefined);
       setMediaGallery([]);
@@ -1112,6 +1452,99 @@ export const CreatePostModal: React.FC<CreatePostModalProps> = ({
                 />
               </div>
 
+              {/* Video Preparation / Upload Progress & Error Banner (visible before and after preview URL creation) */}
+              {mediaType === 'video' &&
+                (videoUploadPhase === 'validating' ||
+                  videoUploadPhase === 'uploading' ||
+                  videoUploadPhase === 'processing' ||
+                  videoUploadPhase === 'error' ||
+                  (videoUploadPhase === 'ready' && Boolean(uploadedVideoUrl))) && (
+                  <div className="space-y-2">
+                    {(videoUploadPhase === 'validating' ||
+                      videoUploadPhase === 'uploading' ||
+                      videoUploadPhase === 'processing') && (
+                      <div
+                        data-testid="post-video-upload-progress"
+                        className="p-3 bg-purple-100/70 border border-purple-300 rounded-xl space-y-2 text-xs text-purple-900"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-2 min-w-0">
+                            <Loader2 className="w-4 h-4 text-purple-700 animate-spin shrink-0" />
+                            <span className="font-semibold truncate">
+                              {videoUploadStageLabel || 'Uploading video...'}
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            data-testid="post-cancel-video-upload-btn"
+                            onClick={handleCancelPostVideoUpload}
+                            className="px-2.5 py-1 rounded-lg bg-white border border-purple-200 hover:bg-slate-100 text-slate-700 text-[11px] font-bold shrink-0 cursor-pointer"
+                          >
+                            Cancel Upload
+                          </button>
+                        </div>
+                        <div className="w-full h-1.5 rounded-full bg-purple-200 overflow-hidden">
+                          <div
+                            className="h-full bg-gradient-to-r from-purple-600 to-teal-500 transition-all duration-150"
+                            style={{ width: `${Math.max(4, Math.min(100, videoUploadPercent))}%` }}
+                          />
+                        </div>
+                      </div>
+                    )}
+
+                    {videoUploadPhase === 'ready' && uploadedVideoUrl && (
+                      <div
+                        data-testid="post-video-upload-ready"
+                        className="p-2.5 bg-teal-50 border border-teal-200 rounded-xl flex items-center justify-between gap-2 text-xs text-teal-800"
+                      >
+                        <div className="flex items-center gap-2 min-w-0">
+                          <CheckCircle2 className="w-4 h-4 text-teal-600 shrink-0" />
+                          <span className="font-semibold truncate">
+                            {videoUploadStageLabel || 'Video uploaded and ready'}
+                          </span>
+                        </div>
+                        {selectedVideoMetadata?.size ? (
+                          <span className="text-[10px] font-mono text-teal-700 shrink-0">
+                            {(selectedVideoMetadata.size / (1024 * 1024)).toFixed(1)} MB
+                          </span>
+                        ) : null}
+                      </div>
+                    )}
+
+                    {videoUploadPhase === 'error' && videoUploadError && (
+                      <div
+                        data-testid="post-video-upload-error"
+                        className="p-3 bg-rose-50 border border-rose-200 rounded-xl space-y-2 text-xs text-rose-800"
+                      >
+                        <div className="flex items-start gap-2">
+                          <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                          <span className="leading-snug">{videoUploadError}</span>
+                        </div>
+                        <div className="flex items-center justify-end gap-2">
+                          {(selectedVideoFileRef.current || rawVideoSourceFileRef.current) && (
+                            <button
+                              type="button"
+                              data-testid="post-retry-video-upload-btn"
+                              onClick={handleRetryPostVideoUpload}
+                              className="px-3 py-1 rounded-lg bg-teal-600 hover:bg-teal-500 text-white text-[11px] font-bold flex items-center gap-1 cursor-pointer"
+                            >
+                              <RotateCcw className="w-3 h-3" />
+                              <span>Retry Upload</span>
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={handleCancelPostVideoUpload}
+                            className="px-2.5 py-1 rounded-lg bg-white border border-rose-200 text-slate-700 text-[11px] font-bold cursor-pointer"
+                          >
+                            Clear Video
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+
               {/* Video Specific View */}
               {videoSrc ? (
                 <div className="space-y-3 bg-purple-50/60 border border-purple-200 rounded-2xl p-4">
@@ -1143,7 +1576,7 @@ export const CreatePostModal: React.FC<CreatePostModalProps> = ({
                       </span>
                       <button
                         type="button"
-                        onClick={handleRemoveVideo}
+                        onClick={handleCancelPostVideoUpload}
                         className="px-3 py-1.5 rounded-xl bg-rose-600 text-white hover:bg-rose-700 text-xs font-bold flex items-center gap-1.5 shadow-sm transition cursor-pointer"
                         title="Delete / Remove this video"
                       >
@@ -1232,6 +1665,8 @@ export const CreatePostModal: React.FC<CreatePostModalProps> = ({
                           preload="metadata"
                           poster={videoThumbnail}
                           className="w-full max-h-80 object-contain"
+                          onLoadedMetadata={handlePostVideoMetadata}
+                          onDurationChange={handlePostVideoMetadata}
                           onError={handleVideoError}
                         >
                           {selectedVideoMetadata?.type && (
@@ -1436,7 +1871,13 @@ export const CreatePostModal: React.FC<CreatePostModalProps> = ({
                 /* Upload Buttons for Video and Photos + AI Editor */
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <label className="border-2 border-dashed border-purple-200 hover:border-purple-600 rounded-2xl p-5 flex flex-col items-center justify-center cursor-pointer bg-purple-50/30 hover:bg-purple-50 transition group">
-                    <input type="file" accept="video/*" onChange={handleMediaUpload} className="hidden" />
+                    <input
+                      data-testid="create-post-video-input"
+                      type="file"
+                      accept="video/*,.mp4,.webm,.mov,.m4v,.3gp"
+                      onChange={handleMediaUpload}
+                      className="hidden"
+                    />
                     <div className="w-10 h-10 rounded-2xl bg-purple-100 text-purple-600 flex items-center justify-center mb-2 group-hover:scale-110 transition">
                       <Video className="w-5 h-5" />
                     </div>
@@ -1534,9 +1975,32 @@ export const CreatePostModal: React.FC<CreatePostModalProps> = ({
                 </button>
               </div>
             ) : (
-              <p className="text-[11px] text-slate-500">
-                Attach licensed or royalty-free audio with verified rights certificate.
-              </p>
+              <div className="space-y-2">
+                <p className="text-[11px] text-slate-500">
+                  Attach licensed or royalty-free audio, or publish original video audio with optional reuse permission.
+                </p>
+                {Boolean(videoSrc) && (
+                  <label className="p-2.5 rounded-xl bg-white border border-purple-200 flex items-center justify-between gap-2 cursor-pointer select-none">
+                    <div className="min-w-0">
+                      <span className="text-[11px] font-bold text-slate-800 block">
+                        Allow others to reuse my original audio
+                      </span>
+                      <span className="text-[10px] text-slate-500 block">
+                        {allowOriginalAudioReuse
+                          ? 'Others can reuse your original audio in Reels and Video Posts with attribution.'
+                          : 'Private to this video post only — audio reuse is disabled.'}
+                      </span>
+                    </div>
+                    <input
+                      type="checkbox"
+                      data-testid="create-post-allow-original-reuse-toggle"
+                      checked={allowOriginalAudioReuse}
+                      onChange={(e) => setAllowOriginalAudioReuse(e.target.checked)}
+                      className="rounded border-slate-300 text-teal-600 focus:ring-teal-500 shrink-0"
+                    />
+                  </label>
+                )}
+              </div>
             )}
           </div>
 
@@ -1675,13 +2139,24 @@ export const CreatePostModal: React.FC<CreatePostModalProps> = ({
             <button
               type="button"
               onClick={handleSubmit}
-              disabled={isPublishing || (!caption.trim() && mediaGallery.length === 0 && !videoSrc)}
+              disabled={
+                isPublishing ||
+                videoUploadPhase === 'validating' ||
+                videoUploadPhase === 'uploading' ||
+                videoUploadPhase === 'processing' ||
+                (!caption.trim() && mediaGallery.length === 0 && !videoSrc)
+              }
               className="px-6 py-2.5 bg-gradient-to-r from-purple-600 to-teal-500 hover:from-purple-500 hover:to-teal-400 text-white text-xs sm:text-sm font-black rounded-xl shadow-md transition flex items-center gap-2 transform active:scale-95 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
             >
               {isPublishing ? (
                 <>
                   <RotateCw className="w-4 h-4 animate-spin" />
                   <span>Publishing...</span>
+                </>
+              ) : videoUploadPhase === 'uploading' || videoUploadPhase === 'processing' ? (
+                <>
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                  <span>Uploading {videoUploadPercent}%...</span>
                 </>
               ) : (
                 <>

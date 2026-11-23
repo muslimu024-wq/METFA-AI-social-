@@ -55,6 +55,7 @@ import {
   getPreferredTranslationLanguage,
   setPreferredTranslationLanguage,
   getTranslationLanguageLabel,
+  invalidatePostTranslations,
 } from '../utils/translationCache';
 import TextSeriesNavigationBar from './TextSeriesNavigationBar';
 import TextPostTranslationBar, { PostTranslationCommand, PostTranslationUiStatus } from './TextPostTranslationBar';
@@ -134,6 +135,8 @@ export interface PostCardProps {
   onViewProfile?: (userId: string) => void;
   allPosts?: CommunityPost[];
   onNavigateToSeriesPart?: (targetPost: CommunityPost) => void;
+  onUseMusic?: (track: AudioTrack) => void;
+  onUseMusicForPost?: (track: AudioTrack) => void;
 }
 
 export const PostCard: React.FC<PostCardProps> = ({
@@ -163,6 +166,8 @@ export const PostCard: React.FC<PostCardProps> = ({
   onViewProfile,
   allPosts,
   onNavigateToSeriesPart,
+  onUseMusic,
+  onUseMusicForPost,
 }) => {
   const { user: authUser } = useAuth();
   const [isMenuOpen, setIsMenuOpen] = useState(false);
@@ -515,11 +520,16 @@ export const PostCard: React.FC<PostCardProps> = ({
 
   const handleInlineSave = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!editCaption.trim()) return;
+    const trimmed = editCaption.trim();
+    if (!trimmed) return;
+    if (trimmed !== (post.caption || post.prompt || '').trim()) {
+      invalidatePostTranslations(post.id);
+      setTranslationState({ isShowingTranslation: false, translatedText: null });
+    }
     const updated: CommunityPost = {
       ...post,
-      caption: editCaption.trim(),
-      prompt: post.prompt || editCaption.trim(),
+      caption: trimmed,
+      prompt: post.prompt || trimmed,
     };
     if (onUpdatePost) {
       onUpdatePost(updated);
@@ -1926,6 +1936,8 @@ export const PostCard: React.FC<PostCardProps> = ({
           isOpen={isLicenseModalOpen}
           track={post.audioTrack}
           onClose={() => setIsLicenseModalOpen(false)}
+          onSelectTrack={onUseMusic}
+          onSelectTrackForPost={onUseMusicForPost}
         />
       )}
 

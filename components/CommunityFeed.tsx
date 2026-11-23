@@ -39,10 +39,12 @@ import {
   Info,
   User,
   UserPlus,
+  Music,
 } from 'lucide-react';
 import { CommunityPost, ProfilePrivacy, SupportedTranslationLanguage, UserProfile, VoiceComment, PostComment } from '../types/community';
 import { GUEST_AVATAR, sanitizeAvatarUrl } from '../services/authService';
 import { AudioTrack } from '../types/audio';
+import { isVerifiedAudioTrack } from '../utils/audioStore';
 import {
   toggleLikePost,
   saveCommunityPosts,
@@ -133,6 +135,8 @@ interface CommunityFeedProps {
   onClearSharedPost?: () => void;
   onOpenReel?: (reelId: string, payload?: { videoSrc?: string; title?: string; author?: any; thumbnailSrc?: string; currentTime?: number }) => void;
   onViewProfile?: (userId: string) => void;
+  onUseMusic?: (track: AudioTrack) => void;
+  onUseMusicForPost?: (track: AudioTrack) => void;
 }
 
 const REACTION_EMOJIS: { [k: string]: { emoji: string; label: string; color: string } } = {
@@ -164,6 +168,8 @@ export const CommunityFeed: React.FC<CommunityFeedProps> = ({
   onClearSharedPost,
   onOpenReel,
   onViewProfile,
+  onUseMusic,
+  onUseMusicForPost,
 }) => {
   const { user: authUser, activeIdentity } = useAuth();
   const [activeFilter, setActiveFilter] = useState<'all' | 'trending' | 'for_you' | 'following'>('all');
@@ -1921,7 +1927,7 @@ export const CommunityFeed: React.FC<CommunityFeedProps> = ({
               />
 
               {/* 2. Caption & Genuine Creator Hashtags ABOVE Media */}
-              {!isPureTextPost && (post.caption || (post.tags && post.tags.length > 0)) && (
+              {!isPureTextPost && (post.caption || post.audioTrack || (post.tags && post.tags.length > 0)) && (
                 <div className="px-4 pb-3 space-y-1.5">
                   {post.caption && (
                     <PostContent
@@ -1952,6 +1958,27 @@ export const CommunityFeed: React.FC<CommunityFeedProps> = ({
                         <span key={i}>#{tag.replace(/^#/, '')}</span>
                       ))}
                     </div>
+                  )}
+                  {post.audioTrack && (
+                    <button
+                      type="button"
+                      data-testid={`feed-post-audio-btn-${post.id}`}
+                      onClick={() => setInspectingAudioTrack(post.audioTrack!)}
+                      className="inline-flex items-center gap-2 px-2.5 py-1.5 rounded-xl bg-purple-50 hover:bg-purple-100 border border-purple-200 text-xs text-slate-800 transition cursor-pointer max-w-full"
+                      title={
+                        isVerifiedAudioTrack(post.audioTrack)
+                          ? 'View verified licensing certificate or use this audio'
+                          : 'View original audio permissions or use this audio'
+                      }
+                    >
+                      <Music className="w-3.5 h-3.5 text-purple-600 shrink-0" />
+                      <span className="font-bold truncate">
+                        {post.audioTrack.title} • {post.audioTrack.artist}
+                      </span>
+                      {isVerifiedAudioTrack(post.audioTrack) && (
+                        <ShieldCheck className="w-3.5 h-3.5 text-teal-600 shrink-0" />
+                      )}
+                    </button>
                   )}
                 </div>
               )}
@@ -2674,6 +2701,8 @@ export const CommunityFeed: React.FC<CommunityFeedProps> = ({
             isOpen={Boolean(inspectingAudioTrack)}
             track={inspectingAudioTrack}
             onClose={() => setInspectingAudioTrack(null)}
+            onSelectTrack={onUseMusic}
+            onSelectTrackForPost={onUseMusicForPost}
           />
         </Suspense>
       )}

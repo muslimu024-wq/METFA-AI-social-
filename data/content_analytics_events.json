@@ -1,0 +1,16 @@
+[
+  {
+    "eventId": "cev_1795254924707_7db5a8c6",
+    "kind": "impression",
+    "contentId": "00000000-0000-4000-8000-000000000101",
+    "contentType": "video",
+    "creatorId": "00000000-0000-4000-8000-000000000001",
+    "viewerId": "00000000-0000-4000-8000-000000000001",
+    "viewerFingerprint": "00000000-0000-4000-8000-000000000001",
+    "trafficSource": "feed",
+    "deviceType": "desktop",
+    "isSelfView": true,
+    "followDelta": 1,
+    "createdAt": "2026-11-21T09:55:24.152Z"
+  }
+]

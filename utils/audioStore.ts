@@ -497,6 +497,11 @@ export const searchAudioTracks = (params: {
   const savedIds = params.userId ? getSavedSoundIds(params.userId) : [];
 
   return allTracks.filter((t) => {
+    // Original creator sounds without explicit allow_reuse permission must never appear as reusable tracks
+    if (t.track_type === 'original' && t.allow_reuse !== true) {
+      return false;
+    }
+
     // 1. Category Filter
     if (category === 'for_you') {
       // Show curated high-engagement tracks or trending sounds
@@ -614,6 +619,31 @@ export const verifyTrackSelectionAllowed = (track?: AudioTrack | null): {
       reason: `Track status "${track.status}" is not eligible for reuse.`,
     };
   }
+  if (track.track_type === 'original') {
+    if (!track.user_id?.trim() && !track.creator_username?.trim()) {
+      return {
+        canSelect: false,
+        reason: 'Original audio creator identity is unverified; reuse is blocked.',
+      };
+    }
+    if (track.allow_reuse !== true) {
+      return {
+        canSelect: false,
+        reason: 'The original creator has not enabled reuse permission (allow_reuse) for this audio.',
+      };
+    }
+  } else {
+    if (
+      Array.isArray(track.territories) &&
+      track.territories.length === 0
+    ) {
+      return {
+        canSelect: false,
+        reason: 'This catalog track has no permitted territories for reuse.',
+      };
+    }
+  }
+
   const now = new Date();
   if (track.license_start) {
     const start = new Date(track.license_start);
@@ -629,7 +659,7 @@ export const verifyTrackSelectionAllowed = (track?: AudioTrack | null): {
     if (!isNaN(expiry.getTime()) && expiry <= now) {
       return {
         canSelect: false,
-        reason: `License expired on ${expiry.toLocaleDateString()}. Cannot be selected for new Reels.`,
+        reason: `License expired on ${expiry.toLocaleDateString()}. Cannot be selected for new Reels or Video Posts.`,
       };
     }
   }
@@ -723,6 +753,7 @@ export const createOriginalSoundRecord = (params: {
   videoSrc?: string;
   title?: string;
   duration?: number;
+  allowReuse?: boolean;
 }): AudioTrack | null => {
   const audioSource = (params.audioUrl || params.videoSrc || '').trim();
   if (!audioSource) {
@@ -730,32 +761,43 @@ export const createOriginalSoundRecord = (params: {
   }
 
   const tracks = getAudioTracks();
+  const canonicalId = `orig_sound_${params.reelId}`;
 
-  // Check if original sound for this reel already exists
-  const existing = tracks.find((t) => t.reel_id === params.reelId && t.track_type === 'original');
+  // Reuse canonical original sound record if already created for this Reel or Video Post
+  const existing = tracks.find(
+    (t) =>
+      t.track_type === 'original' &&
+      (t.id === canonicalId || t.reel_id === params.reelId)
+  );
   if (existing) return existing;
 
   const cleanHandle = (params.username || 'creator').replace(/^@/, '') || 'creator';
   const originalSoundTitle = params.title || `Original sound — @${cleanHandle}`;
+  const allowReuse = Boolean(params.allowReuse);
 
   const newOriginalSound: AudioTrack = {
-    id: `orig_sound_${params.reelId}_${Date.now()}`,
+    id: canonicalId,
     title: originalSoundTitle,
     artist: `@${cleanHandle}`,
     creator_username: cleanHandle,
     creator_avatar: params.userAvatar,
     user_id: params.userId,
     reel_id: params.reelId,
+    allow_reuse: allowReuse,
     audio_url: audioSource,
     cover_url: params.userAvatar || GUEST_AVATAR,
     duration: params.duration || 15,
     genre: 'Original Audio',
     mood: 'Authentic',
     track_type: 'original',
-    license_type: 'Creator Original Sound (Attribution Required)',
+    license_type: allowReuse
+      ? 'Creator Original Sound (Reuse Permitted)'
+      : 'Creator Original Sound (Creator Only)',
     license_source: `Uploaded by @${cleanHandle} on Metfa Social`,
     attribution_required: true,
-    attribution_requirements: `Original creator audio uploaded by @${cleanHandle}. Not verified royalty-free or cleared for external commercial redistribution.`,
+    attribution_requirements: allowReuse
+      ? `Original creator audio by @${cleanHandle}. Creator permitted in-app reuse with attribution.`
+      : `Original creator audio by @${cleanHandle}. Reuse is disabled by creator.`,
     commercial_use_allowed: false,
     commercial_usage_allowed: false,
     monetization_rules: 'User-uploaded original audio; creator attribution required, non-commercial reuse only.',
@@ -1096,7 +1138,9 @@ export const classifyReelAudioState = (
         isVerified: false,
         label: track.title || 'Original audio',
         description:
-          'Creator-uploaded original audio. Rights and third-party clearance are not independently verified.',
+          track.allow_reuse === true
+            ? 'Creator-uploaded original audio. Creator permitted reuse with attribution.'
+            : 'Creator-uploaded original audio. Creator has not enabled reuse permission.',
       };
     }
     if (isVerifiedAudioTrack(track)) {

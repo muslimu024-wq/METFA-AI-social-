@@ -13,6 +13,8 @@ import {
   Play,
   Loader2,
   FileVideo,
+  AlertCircle,
+  RotateCcw,
 } from 'lucide-react';
 import { Conversation, Message, MessageType } from '../../types/messaging';
 import { UserProfile } from '../../types/community';
@@ -22,6 +24,11 @@ import {
   markConversationAsRead,
   subscribeToConversationMessages,
 } from '../../services/messagingService';
+import {
+  detectVideoMimeFromBytes,
+  readBlobHeaderBytes,
+} from '../../services/storageService';
+import { prepareVideoForUpload } from '../../services/videoPreparationService';
 import AudioMessagePlayer from './AudioMessagePlayer';
 import VoiceRecorder from './VoiceRecorder';
 import { GUEST_AVATAR, sanitizeAvatarUrl } from '../../services/authService';
@@ -55,12 +62,27 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
   const [pendingFile, setPendingFile] = useState<File | null>(null);
   const [pendingFilePreview, setPendingFilePreview] = useState<string | null>(null);
   const [pendingFileType, setPendingFileType] = useState<MessageType>('image');
+  const [pendingVideoMeta, setPendingVideoMeta] = useState<{
+    duration?: number;
+    width?: number;
+    height?: number;
+  } | null>(null);
+  const [isPreparingMedia, setIsPreparingMedia] = useState(false);
+  const [mediaPrepLabel, setMediaPrepLabel] = useState('');
+  const [mediaError, setMediaError] = useState<string | null>(null);
+  const [sendUploadPercent, setSendUploadPercent] = useState(0);
+  const [sendUploadStage, setSendUploadStage] = useState<
+    'preparing' | 'uploading' | 'processing' | 'done' | null
+  >(null);
+  const [sendUploadError, setSendUploadError] = useState<string | null>(null);
 
   // Zoomed image modal
   const [zoomedImageUrl, setZoomedImageUrl] = useState<string | null>(null);
 
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const prepAbortRef = useRef<AbortController | null>(null);
+  const sendAbortRef = useRef<AbortController | null>(null);
 
   // Scroll smoothly to bottom
   const scrollToBottom = (behavior: ScrollBehavior = 'smooth') => {
@@ -104,6 +126,18 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
     return () => {
       isMounted = false;
       unsubscribe();
+      if (prepAbortRef.current) {
+        try {
+          prepAbortRef.current.abort();
+        } catch {}
+        prepAbortRef.current = null;
+      }
+      if (sendAbortRef.current) {
+        try {
+          sendAbortRef.current.abort();
+        } catch {}
+        sendAbortRef.current = null;
+      }
     };
   }, [conversationId, currentUserId]);
 
@@ -214,48 +248,166 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
     }
   };
 
-  // Handle File Selection (Photo / Video)
-  const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+  // Handle File Selection (Photo / Video with Android empty-MIME sniffing & automatic video optimization)
+  const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    // Reset input immediately so user can re-pick the same file after cancel/error
+    if (fileInputRef.current) fileInputRef.current.value = '';
     if (!file) return;
 
-    const isVideo = file.type.startsWith('video/');
-    setPendingFileType(isVideo ? 'video' : 'image');
-    setPendingFile(file);
+    setMediaError(null);
 
-    const previewUrl = URL.createObjectURL(file);
-    setPendingFilePreview(previewUrl);
+    const normalizedType = (file.type || '').toLowerCase();
+    let isVideo =
+      normalizedType.startsWith('video/') ||
+      /\.(mp4|webm|mov|m4v|3gp|3g2|ogv|ogg|mkv|avi|wmv|flv)$/i.test(file.name);
 
-    // Reset input
-    if (fileInputRef.current) fileInputRef.current.value = '';
+    if (
+      !isVideo &&
+      (!normalizedType || normalizedType === 'application/octet-stream') &&
+      !/\.(jpe?g|png|gif|webp|bmp|heic|heif|svg)$/i.test(file.name)
+    ) {
+      try {
+        const headerBytes = await readBlobHeaderBytes(file, 64);
+        const sniffed = detectVideoMimeFromBytes(headerBytes);
+        if (sniffed && !sniffed.isNonVideoSignature) {
+          isVideo = true;
+        }
+      } catch {
+        // Fallback cleanly
+      }
+    }
+
+    if (!isVideo) {
+      if (pendingFilePreview) URL.revokeObjectURL(pendingFilePreview);
+      setPendingFileType('image');
+      setPendingVideoMeta(null);
+      setPendingFile(file);
+      const previewUrl = URL.createObjectURL(file);
+      setPendingFilePreview(previewUrl);
+      return;
+    }
+
+    if (prepAbortRef.current) {
+      try {
+        prepAbortRef.current.abort();
+      } catch {}
+    }
+    const controller = new AbortController();
+    prepAbortRef.current = controller;
+
+    setIsPreparingMedia(true);
+    setMediaPrepLabel('Checking video...');
+
+    setSendUploadError(null);
+    setSendUploadPercent(0);
+    setSendUploadStage(null);
+
+    try {
+      const prepared = await prepareVideoForUpload(file, {
+        signal: controller.signal,
+        onProgress: (info) => {
+          setMediaPrepLabel(info.label);
+        },
+      });
+
+      if (controller.signal.aborted) return;
+      if (pendingFilePreview) URL.revokeObjectURL(pendingFilePreview);
+
+      const previewUrl = URL.createObjectURL(prepared.uploadFile);
+      setPendingFileType('video');
+      setPendingVideoMeta({
+        duration:
+          prepared.inspection.durationSeconds > 0
+            ? Math.max(1, Math.round(prepared.inspection.durationSeconds))
+            : undefined,
+        width: prepared.inspection.width > 0 ? prepared.inspection.width : undefined,
+        height: prepared.inspection.height > 0 ? prepared.inspection.height : undefined,
+      });
+      setPendingFile(prepared.uploadFile);
+      setPendingFilePreview(previewUrl);
+      setSendUploadError(null);
+    } catch (err: any) {
+      if (err?.name === 'AbortError' || controller.signal.aborted) {
+        return;
+      }
+      setMediaError(err?.message || 'Selected video could not be prepared for sending.');
+    } finally {
+      if (prepAbortRef.current === controller) {
+        prepAbortRef.current = null;
+      }
+      setIsPreparingMedia(false);
+      setMediaPrepLabel('');
+    }
   };
 
-  // Cancel Pending File
+  // Explicitly discard Pending File, Video Preparation, or active Upload
   const handleCancelPendingFile = () => {
+    if (prepAbortRef.current) {
+      try {
+        prepAbortRef.current.abort();
+      } catch {}
+      prepAbortRef.current = null;
+    }
+    if (sendAbortRef.current) {
+      try {
+        sendAbortRef.current.abort();
+      } catch {}
+      sendAbortRef.current = null;
+    }
+    setIsPreparingMedia(false);
+    setMediaPrepLabel('');
+    setMediaError(null);
+    setSendUploadPercent(0);
+    setSendUploadStage(null);
+    setSendUploadError(null);
+    setIsSending(false);
     if (pendingFilePreview) URL.revokeObjectURL(pendingFilePreview);
     setPendingFile(null);
     setPendingFilePreview(null);
+    setPendingVideoMeta(null);
   };
 
-  // Send Pending File (Photo / Video)
+  // Abort an active media transfer while keeping the pending attachment intact for retry or removal
+  const handleAbortMediaUpload = () => {
+    if (sendAbortRef.current) {
+      try {
+        sendAbortRef.current.abort();
+      } catch {}
+      sendAbortRef.current = null;
+    }
+  };
+
+  // Send Pending File (Photo / Video) — retains pending attachment until upload succeeds or explicit cancellation
   const handleSendPendingFile = async () => {
     if (!pendingFile || isSending) return;
 
+    const controller = new AbortController();
+    sendAbortRef.current = controller;
+
     setIsSending(true);
+    setSendUploadError(null);
+    setSendUploadPercent(2);
+    setSendUploadStage('preparing');
+
     const optimisticId = `optimistic_media_${Date.now()}`;
     const optimisticUrl = pendingFilePreview || '';
+    const fileToUpload = pendingFile;
+    const textCaption = inputText.trim();
+    const mediaType = pendingFileType;
 
     const optimisticMsg: Message = {
       id: optimisticId,
       conversationId,
       senderId: currentUserId,
-      content: inputText.trim(),
-      messageType: pendingFileType,
+      content: textCaption,
+      messageType: mediaType,
       mediaUrl: optimisticUrl,
       mediaMetadata: {
-        fileName: pendingFile.name,
-        size: pendingFile.size,
-        mimeType: pendingFile.type,
+        fileName: fileToUpload.name,
+        size: fileToUpload.size,
+        mimeType: fileToUpload.type,
+        ...(mediaType === 'video' && pendingVideoMeta ? pendingVideoMeta : {}),
       },
       createdAt: new Date().toISOString(),
       isRead: false,
@@ -266,17 +418,8 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
     setMessages((prev) => [...prev, optimisticMsg]);
     setTimeout(() => scrollToBottom('smooth'), 50);
 
-    const fileToUpload = pendingFile;
-    const textCaption = inputText.trim();
-    const mediaType = pendingFileType;
-
-    // Reset preview
-    setPendingFile(null);
-    setPendingFilePreview(null);
-    setInputText('');
-
     try {
-      const { message, error } = await sendMessage({
+      const result = await sendMessage({
         conversationId,
         senderId: currentUserId,
         content: textCaption,
@@ -286,20 +429,53 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
           fileName: fileToUpload.name,
           size: fileToUpload.size,
           mimeType: fileToUpload.type,
+          ...(mediaType === 'video' && pendingVideoMeta ? pendingVideoMeta : {}),
         },
         senderProfile: currentUserProfile,
+        signal: controller.signal,
+        onProgress: (info) => {
+          if (controller.signal.aborted) return;
+          setSendUploadStage(info.stage);
+          setSendUploadPercent(info.percent);
+        },
       });
 
-      if (message) {
-        setMessages((prev) => prev.map((m) => (m.id === optimisticId ? message : m)));
-      } else if (error) {
-        setMessages((prev) =>
-          prev.map((m) => (m.id === optimisticId ? { ...m, isPending: false, error } : m))
+      if (result.aborted || controller.signal.aborted) {
+        setMessages((prev) => prev.filter((m) => m.id !== optimisticId));
+        setSendUploadError('Upload cancelled. Your attachment is still ready to send or remove.');
+        return;
+      }
+
+      if (result.message) {
+        setMessages((prev) => prev.map((m) => (m.id === optimisticId ? result.message! : m)));
+        if (pendingFilePreview) URL.revokeObjectURL(pendingFilePreview);
+        setPendingFile(null);
+        setPendingFilePreview(null);
+        setPendingVideoMeta(null);
+        setInputText('');
+        setSendUploadError(null);
+        setSendUploadPercent(0);
+        setSendUploadStage(null);
+      } else {
+        setMessages((prev) => prev.filter((m) => m.id !== optimisticId));
+        setSendUploadError(
+          result.error || 'Failed to upload media attachment. Your attachment was preserved—tap Retry.'
         );
       }
-    } catch (err) {
-      console.warn('[ChatScreen] Media send error:', err);
+    } catch (err: any) {
+      setMessages((prev) => prev.filter((m) => m.id !== optimisticId));
+      if (err?.name === 'AbortError' || controller.signal.aborted) {
+        setSendUploadError('Upload cancelled. Your attachment is still ready to send or remove.');
+      } else {
+        console.warn('[ChatScreen] Media send error:', err);
+        setSendUploadError(
+          err?.message || 'Failed to upload media attachment. Your attachment was preserved—tap Retry.'
+        );
+      }
     } finally {
+      if (sendAbortRef.current === controller) {
+        sendAbortRef.current = null;
+      }
       setIsSending(false);
     }
   };
@@ -497,50 +673,146 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
         <div ref={messagesEndRef} />
       </div>
 
-      {/* 3. Pending File Attachment Preview Modal Bar */}
+      {/* 3. Video Preparation / Error / Pending File Attachment Bar */}
+      {isPreparingMedia && (
+        <div
+          data-testid="chat-video-prep-progress"
+          className="bg-slate-900/95 text-white px-4 py-2.5 border-t border-slate-800 flex items-center justify-between gap-3 text-xs animate-fadeIn"
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            <Loader2 className="w-4 h-4 text-teal-400 animate-spin shrink-0" />
+            <span className="truncate font-medium">{mediaPrepLabel || 'Preparing video...'}</span>
+          </div>
+          <button
+            type="button"
+            onClick={handleCancelPendingFile}
+            className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-[11px] font-bold shrink-0"
+          >
+            Cancel
+          </button>
+        </div>
+      )}
+
+      {mediaError && (
+        <div
+          data-testid="chat-video-prep-error"
+          className="bg-rose-50 text-rose-800 px-4 py-2.5 border-t border-rose-200 flex items-center justify-between gap-3 text-xs animate-fadeIn"
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
+            <span className="leading-snug">{mediaError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setMediaError(null)}
+            className="p-1 text-rose-500 hover:text-rose-800 shrink-0"
+            title="Dismiss"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
       {pendingFile && pendingFilePreview && (
-        <div className="bg-slate-900/90 backdrop-blur-md text-white px-4 py-3 border-t border-slate-800 flex items-center justify-between gap-3 animate-fadeIn">
-          <div className="flex items-center gap-3 min-w-0">
-            {pendingFileType === 'video' ? (
-              <div className="w-12 h-12 bg-slate-800 rounded-xl flex items-center justify-center shrink-0 border border-slate-700">
-                <FileVideo className="w-6 h-6 text-teal-400" />
+        <div
+          data-testid="chat-pending-attachment"
+          className="bg-slate-900/95 backdrop-blur-md text-white px-4 py-3 border-t border-slate-800 space-y-2.5 animate-fadeIn"
+        >
+          <div className="flex items-center justify-between gap-3">
+            <div className="flex items-center gap-3 min-w-0">
+              {pendingFileType === 'video' ? (
+                <div className="w-12 h-12 bg-slate-800 rounded-xl flex items-center justify-center shrink-0 border border-slate-700">
+                  <FileVideo className="w-6 h-6 text-teal-400" />
+                </div>
+              ) : (
+                <img
+                  src={pendingFilePreview}
+                  alt="Upload preview"
+                  className="w-12 h-12 rounded-xl object-cover shrink-0 border border-slate-700"
+                />
+              )}
+              <div className="flex flex-col min-w-0">
+                <span className="text-xs font-bold text-white truncate">
+                  {pendingFile.name}
+                </span>
+                <span className="text-[10px] text-slate-400">
+                  {(pendingFile.size / 1024 / 1024).toFixed(2)} MB •{' '}
+                  {isSending
+                    ? sendUploadStage === 'processing'
+                      ? `Finalizing... ${sendUploadPercent}%`
+                      : `Uploading... ${sendUploadPercent}%`
+                    : sendUploadError
+                    ? 'Needs retry'
+                    : 'Ready to send'}
+                </span>
               </div>
-            ) : (
-              <img
-                src={pendingFilePreview}
-                alt="Upload preview"
-                className="w-12 h-12 rounded-xl object-cover shrink-0 border border-slate-700"
-              />
-            )}
-            <div className="flex flex-col min-w-0">
-              <span className="text-xs font-bold text-white truncate">
-                {pendingFile.name}
-              </span>
-              <span className="text-[10px] text-slate-400">
-                {(pendingFile.size / 1024 / 1024).toFixed(2)} MB • Ready to send
-              </span>
+            </div>
+
+            <div className="flex items-center gap-2 shrink-0">
+              {isSending ? (
+                <button
+                  type="button"
+                  data-testid="chat-cancel-upload-btn"
+                  onClick={handleAbortMediaUpload}
+                  className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold text-xs transition"
+                >
+                  Cancel Upload
+                </button>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    data-testid="chat-remove-pending-btn"
+                    onClick={handleCancelPendingFile}
+                    className="p-1.5 rounded-xl text-slate-400 hover:text-white hover:bg-slate-800 transition"
+                    title="Remove attachment"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                  <button
+                    type="button"
+                    data-testid={sendUploadError ? 'chat-retry-upload-btn' : 'chat-send-media-btn'}
+                    onClick={handleSendPendingFile}
+                    className="px-3.5 py-1.5 rounded-xl bg-teal-500 hover:bg-teal-400 text-slate-950 font-bold text-xs flex items-center gap-1 shadow-md transition"
+                  >
+                    {sendUploadError ? (
+                      <>
+                        <RotateCcw className="w-3.5 h-3.5" />
+                        <span>Retry Upload</span>
+                      </>
+                    ) : (
+                      <>
+                        <Send className="w-3.5 h-3.5" />
+                        <span>Send Media</span>
+                      </>
+                    )}
+                  </button>
+                </>
+              )}
             </div>
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
-            <button
-              type="button"
-              onClick={handleCancelPendingFile}
-              className="p-1.5 rounded-xl text-slate-400 hover:text-white hover:bg-slate-800 transition"
-              title="Remove attachment"
+          {isSending && (
+            <div
+              data-testid="chat-video-upload-progress"
+              className="w-full h-1.5 rounded-full bg-slate-800 overflow-hidden"
             >
-              <X className="w-4 h-4" />
-            </button>
-            <button
-              type="button"
-              onClick={handleSendPendingFile}
-              disabled={isSending}
-              className="px-3.5 py-1.5 rounded-xl bg-teal-500 hover:bg-teal-400 text-slate-950 font-bold text-xs flex items-center gap-1 shadow-md transition disabled:opacity-50"
+              <div
+                className="h-full bg-gradient-to-r from-teal-400 to-emerald-400 transition-all duration-150"
+                style={{ width: `${Math.max(4, Math.min(100, sendUploadPercent))}%` }}
+              />
+            </div>
+          )}
+
+          {!isSending && sendUploadError && (
+            <div
+              data-testid="chat-video-upload-error"
+              className="flex items-start gap-2 text-[11px] text-rose-300 bg-rose-950/50 border border-rose-800/60 rounded-xl px-3 py-2"
             >
-              <Send className="w-3.5 h-3.5" />
-              <span>{isSending ? 'Sending...' : 'Send Media'}</span>
-            </button>
-          </div>
+              <AlertCircle className="w-3.5 h-3.5 text-rose-400 shrink-0 mt-0.5" />
+              <span className="leading-snug flex-1">{sendUploadError}</span>
+            </div>
+          )}
         </div>
       )}
 

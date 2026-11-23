@@ -30,6 +30,7 @@ export interface AudioTrack {
   reel_id?: string;
   creator_username?: string;
   creator_avatar?: string;
+  allow_reuse?: boolean;
 
   // Licensing & Rights Metadata
   rights_holder?: string;

@@ -1,7 +1,8 @@
 import { supabase, isSupabaseConfigured, getClientAuthToken } from './supabaseClient';
 import { Conversation, Message, MessageType, MessageMediaMetadata, ConversationMember } from '../types/messaging';
 import { UserProfile } from '../types/community';
-import { uploadMediaItem } from './storageService';
+import { uploadMediaItem, UploadProgressInfo } from './storageService';
+import { supabaseStorageProvider } from './storageProviders';
 import { getDefaultAvatar, sanitizeAvatarUrl } from './authService';
 
 // In-memory cache for temporary signed URLs (expires in 45 minutes)
@@ -447,7 +448,9 @@ export async function sendMessage(params: {
   mediaFile?: File | Blob;
   mediaMetadata?: MessageMediaMetadata;
   senderProfile?: UserProfile;
-}): Promise<{ message: Message | null; error?: string }> {
+  signal?: AbortSignal;
+  onProgress?: (info: UploadProgressInfo) => void;
+}): Promise<{ message: Message | null; error?: string; aborted?: boolean }> {
   const {
     conversationId,
     senderId,
@@ -456,17 +459,28 @@ export async function sendMessage(params: {
     mediaFile,
     mediaMetadata,
     senderProfile,
+    signal,
+    onProgress,
   } = params;
 
   if (!conversationId || !senderId) {
     return { message: null, error: 'Conversation ID and Sender ID are required' };
   }
 
+  if (signal?.aborted) {
+    return { message: null, error: 'Upload cancelled.', aborted: true };
+  }
+
   let finalMediaUrl: string | undefined = undefined;
   let finalMetadata: MessageMediaMetadata | undefined = mediaMetadata;
 
-  // 1. Upload media directly to private 'messages' bucket if present
+  // 1. Upload media strictly to private 'messages' bucket (TUS > 6 MB, XHR <= 6 MB)
+  // NEVER fall back from a private message attachment to the public 'posts' bucket.
   if (mediaFile) {
+    const uploadController = new AbortController();
+    const forwardAbort = () => uploadController.abort();
+    signal?.addEventListener('abort', forwardAbort, { once: true });
+
     try {
       if (isSupabaseConfigured()) {
         const fileExt =
@@ -475,72 +489,79 @@ export async function sendMessage(params: {
         const sanitizedFileName = (
           mediaMetadata?.fileName || `media.${fileExt}`
         ).replace(/[^a-zA-Z0-9._-]/g, '_');
-        
-        // Exact target path: ${conversationId}/${senderId}/${messageType}_${Date.now()}_${sanitizedFileName}
-        // First folder: conversationId; Second folder: authenticated senderId
+
+        // Preserve exact RLS object path: ${conversationId}/${senderId}/${messageType}_${Date.now()}_${sanitizedFileName}
         const storagePath = `${conversationId}/${senderId}/${messageType}_${Date.now()}_${sanitizedFileName}`;
+        const resolvedMime =
+          mediaMetadata?.mimeType ||
+          (mediaFile as any).type ||
+          (messageType === 'video'
+            ? 'video/mp4'
+            : messageType === 'voice'
+            ? 'audio/webm'
+            : 'image/jpeg');
 
-        const { data: uploadData, error: uploadErr } = await supabase.storage
-          .from('messages')
-          .upload(storagePath, mediaFile, {
-            contentType:
-              mediaMetadata?.mimeType ||
-              (mediaFile as any).type ||
-              (messageType === 'video'
-                ? 'video/mp4'
-                : messageType === 'voice'
-                ? 'audio/webm'
-                : 'image/jpeg'),
-            upsert: false,
-          });
+        const uploadResult = await supabaseStorageProvider.upload({
+          blob: mediaFile,
+          sanitizedFileName,
+          uniquePath: storagePath,
+          mimeType: resolvedMime,
+          determinedType: messageType === 'video' ? 'video' : 'image',
+          userId: senderId,
+          bucketName: 'messages',
+          isPrivateBucket: true,
+          upsert: false,
+          lastModified: mediaFile instanceof File ? mediaFile.lastModified : undefined,
+          signal: uploadController.signal,
+          onProgress,
+        });
 
-        if (!uploadErr && uploadData?.path) {
-          finalMediaUrl = uploadData.path;
-          finalMetadata = {
-            ...mediaMetadata,
-            size: mediaFile.size,
-            mimeType: (mediaFile as any).type || mediaMetadata?.mimeType,
-            fileName: sanitizedFileName,
-          };
-        } else if (uploadErr) {
-          console.warn('[MessagingService] Private bucket upload notice:', uploadErr.message);
-          // Fallback to storageService if bucket policies are currently updating
-          const fallbackRes = await uploadMediaItem(mediaFile, {
-            userId: senderId,
-            type: messageType === 'video' ? 'video' : 'image',
-            fileName: mediaMetadata?.fileName || `msg_${messageType}_${Date.now()}`,
-          });
-          if (fallbackRes?.url) {
-            finalMediaUrl = fallbackRes.url;
-            finalMetadata = {
-              ...mediaMetadata,
-              size: mediaFile.size,
-              mimeType: (mediaFile as any).type,
-              fileName: fallbackRes.fileName,
-            };
-          }
-        }
+        finalMediaUrl = uploadResult.url || storagePath;
+        finalMetadata = {
+          ...mediaMetadata,
+          size: mediaFile.size,
+          mimeType: resolvedMime,
+          fileName: sanitizedFileName,
+        };
       } else {
-        // Fallback for non-Supabase local server
-        const fallbackRes = await uploadMediaItem(mediaFile, {
+        // Local development fallback when cloud Supabase is not configured (marks visibility: 'private')
+        const localRes = await uploadMediaItem(mediaFile, {
           userId: senderId,
           type: messageType === 'video' ? 'video' : 'image',
           fileName: mediaMetadata?.fileName || `msg_${messageType}_${Date.now()}`,
+          visibility: 'private',
+          signal: uploadController.signal,
+          onProgress,
         });
-        if (fallbackRes?.url) {
-          finalMediaUrl = fallbackRes.url;
-          finalMetadata = {
-            ...mediaMetadata,
-            size: mediaFile.size,
-            mimeType: (mediaFile as any).type,
-            fileName: fallbackRes.fileName,
-          };
+        if (!localRes?.url) {
+          return { message: null, error: 'Failed to upload media attachment' };
         }
+        finalMediaUrl = localRes.url;
+        finalMetadata = {
+          ...mediaMetadata,
+          size: mediaFile.size,
+          mimeType: (mediaFile as any).type || mediaMetadata?.mimeType,
+          fileName: localRes.fileName,
+        };
       }
-    } catch (uploadErr) {
-      console.warn('[MessagingService] Media upload error:', uploadErr);
-      return { message: null, error: 'Failed to upload media attachment' };
+    } catch (uploadErr: any) {
+      if (uploadErr?.name === 'AbortError' || signal?.aborted || uploadController.signal.aborted) {
+        return { message: null, error: 'Media upload cancelled.', aborted: true };
+      }
+      console.warn('[MessagingService] Private media upload error:', uploadErr);
+      return {
+        message: null,
+        error:
+          uploadErr?.message ||
+          'Failed to upload private media attachment. Your attachment was preserved—please retry.',
+      };
+    } finally {
+      signal?.removeEventListener('abort', forwardAbort);
     }
+  }
+
+  if (signal?.aborted) {
+    return { message: null, error: 'Message send cancelled.', aborted: true };
   }
 
   // 2. Insert into Supabase if configured
@@ -605,6 +626,12 @@ export async function sendMessage(params: {
       return { message: mapped };
     } catch (err: any) {
       console.warn('[MessagingService] Supabase error in sendMessage:', err);
+      if (mediaFile) {
+        return {
+          message: null,
+          error: err?.message || 'Failed to deliver media message. Please retry.',
+        };
+      }
     }
   }
 

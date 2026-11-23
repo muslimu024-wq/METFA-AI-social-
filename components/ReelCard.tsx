@@ -62,6 +62,8 @@ export interface ReelCardProps {
   onOpenComments?: (reel: ReelHighlight) => void;
   onShowToast?: (message: string) => void;
   onViewProfile?: (userId: string) => void;
+  onUseMusic?: (track: AudioTrack) => void;
+  onUseMusicForPost?: (track: AudioTrack) => void;
   compactMode?: boolean;
 }
 
@@ -78,10 +80,13 @@ export const ReelCard: React.FC<ReelCardProps> = ({
   onOpenComments,
   onShowToast,
   onViewProfile,
+  onUseMusic,
+  onUseMusicForPost,
   compactMode = false,
 }) => {
   const { user: authUser } = useAuth();
   const [isPlaying, setIsPlaying] = useState(false);
+  const [isAudioActivelyPlaying, setIsAudioActivelyPlaying] = useState(false);
   const [isMuted, setIsMuted] = useState(true);
   const [isMenuOpen, setIsMenuOpen] = useState(false);
   const [isInlineEditing, setIsInlineEditing] = useState(false);
@@ -142,14 +147,61 @@ export const ReelCard: React.FC<ReelCardProps> = ({
   );
 
   useEffect(() => {
-    return attachSyncedAudioController({
-      videoEl: videoRef.current,
-      audioEl: soundtrackAudioRef.current,
+    const vEl = videoRef.current;
+    const aEl = soundtrackAudioRef.current;
+
+    const syncAudioState = () => {
+      if (!vEl) {
+        setIsAudioActivelyPlaying(false);
+        return;
+      }
+      const videoAudioActive =
+        !vEl.paused && !vEl.ended && vEl.readyState >= 2 && !isMuted && !vEl.muted && vEl.volume > 0;
+      const trackAudioActive = Boolean(
+        aEl && !vEl.paused && !vEl.ended && !isMuted && !aEl.paused && !aEl.ended && !aEl.muted && aEl.volume > 0
+      );
+      setIsAudioActivelyPlaying(videoAudioActive || trackAudioActive);
+    };
+
+    const cleanupAudioCtrl = attachSyncedAudioController({
+      videoEl: vEl,
+      audioEl: aEl,
       isActive,
       isMuted,
       audioUrl: distinctAudioUrl,
       audioConfig: reel.audioConfig || null,
+      onAudioPlayStateChange: syncAudioState,
     });
+
+    const events: (keyof HTMLMediaElementEventMap)[] = [
+      'play',
+      'playing',
+      'pause',
+      'ended',
+      'waiting',
+      'stalled',
+      'emptied',
+      'error',
+      'canplay',
+      'volumechange',
+    ];
+    if (vEl) {
+      events.forEach((evt) => vEl.addEventListener(evt, syncAudioState));
+    }
+    if (aEl) {
+      events.forEach((evt) => aEl.addEventListener(evt, syncAudioState));
+    }
+    syncAudioState();
+
+    return () => {
+      cleanupAudioCtrl();
+      if (vEl) {
+        events.forEach((evt) => vEl.removeEventListener(evt, syncAudioState));
+      }
+      if (aEl) {
+        events.forEach((evt) => aEl.removeEventListener(evt, syncAudioState));
+      }
+    };
   }, [isActive, isMuted, distinctAudioUrl, reel.audioConfig]);
 
   useEffect(() => {
@@ -167,6 +219,7 @@ export const ReelCard: React.FC<ReelCardProps> = ({
     } else if (!isActive && videoRef.current) {
       videoRef.current.pause();
       setIsPlaying(false);
+      setIsAudioActivelyPlaying(false);
     }
   }, [isActive, reel.id, reel.author?.id, userProfile?.id]);
 
@@ -686,11 +739,18 @@ export const ReelCard: React.FC<ReelCardProps> = ({
               >
                 <Music
                   className={`w-3 h-3 shrink-0 ${
-                    isPlaying && !isMuted
+                    isAudioActivelyPlaying
                       ? 'text-teal-300 motion-safe:animate-spin'
                       : 'text-teal-400/80'
                   }`}
                 />
+                {isAudioActivelyPlaying && (
+                  <span className="flex items-end gap-[1.5px] h-2.5 shrink-0" aria-hidden="true">
+                    <span className="w-[2px] h-full rounded-full bg-teal-300 metfa-eq-bar-1" />
+                    <span className="w-[2px] h-full rounded-full bg-teal-200 metfa-eq-bar-2" />
+                    <span className="w-[2px] h-full rounded-full bg-teal-300 metfa-eq-bar-3" />
+                  </span>
+                )}
                 <span className="truncate">{reel.musicTrack}</span>
                 {isVerifiedAudioTrack(resolvedAudioTrack) && (
                   <ShieldCheck className="w-3 h-3 text-teal-400 shrink-0 ml-0.5" />
@@ -724,6 +784,8 @@ export const ReelCard: React.FC<ReelCardProps> = ({
           isOpen={isLicenseModalOpen}
           track={resolvedAudioTrack}
           onClose={() => setIsLicenseModalOpen(false)}
+          onSelectTrack={onUseMusic}
+          onSelectTrackForPost={onUseMusicForPost}
         />
       )}
 

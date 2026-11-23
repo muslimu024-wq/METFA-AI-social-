@@ -170,7 +170,12 @@ export function convertCommunityPostToReel(post: CommunityPost): ReelHighlight |
     sourcePostType: post.postType === 'reel' ? 'reel' : 'media',
     videoSrc: post.videoSrc,
     thumbnailSrc: post.videoThumbnail || post.imageSrc || undefined,
-    duration: 15,
+    duration:
+      typeof (post as any).duration === 'number' && (post as any).duration >= 0
+        ? (post as any).duration
+        : typeof post.audioTrack?.duration === 'number' && post.audioTrack.duration > 0
+        ? post.audioTrack.duration
+        : 0,
     likesCount: Number(post.likesCount) || 0,
     commentsCount: Number(post.commentsCount) || 0,
     sharesCount: Number(post.sharesCount) || 0,
@@ -432,14 +437,22 @@ export async function createPersistentReel(
   }
 
   if (params.audioTrack) {
-    const rightsCheck = verifyTrackSelectionAllowed(params.audioTrack);
-    if (!rightsCheck.canSelect) {
-      return {
-        success: false,
-        error:
-          rightsCheck.reason ||
-          'Selected soundtrack is no longer eligible for reuse under current rights rules.',
-      };
+    const isSelfRecordedOriginal =
+      params.audioTrack.track_type === 'original' &&
+      params.audioTrack.user_id === params.author.id &&
+      (typeof params.videoSource === 'string'
+        ? params.audioTrack.audio_url === params.videoSource
+        : Boolean(params.audioTrack.reel_id));
+    if (!isSelfRecordedOriginal) {
+      const rightsCheck = verifyTrackSelectionAllowed(params.audioTrack);
+      if (!rightsCheck.canSelect) {
+        return {
+          success: false,
+          error:
+            rightsCheck.reason ||
+            'Selected soundtrack is no longer eligible for reuse under current rights rules.',
+        };
+      }
     }
   }
 
@@ -564,6 +577,11 @@ export async function createPersistentReel(
 
         if (!error && data) {
           const createdReel = mapSupabaseRowToReel(data);
+          if (typeof data.duration !== 'number' && typeof params.duration === 'number' && params.duration > 0) {
+            createdReel.duration = params.duration;
+          } else if (typeof data.duration !== 'number' && typeof params.duration === 'number' && params.duration === 0) {
+            createdReel.duration = 0;
+          }
           if (params.author.profilePrivacy) {
             createdReel.authorProfilePrivacy = params.author.profilePrivacy;
             createdReel.author.profilePrivacy = params.author.profilePrivacy;
@@ -613,7 +631,7 @@ export async function createPersistentReel(
       sourcePostType: 'reel',
       videoSrc: permanentVideoUrl,
       thumbnailSrc: permanentThumbUrl,
-      duration: params.duration || 15,
+      duration: typeof params.duration === 'number' && params.duration > 0 ? params.duration : 0,
       likesCount: 0,
       commentsCount: 0,
       sharesCount: 0,

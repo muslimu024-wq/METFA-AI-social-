@@ -606,6 +606,42 @@ export const SocialEcosystemModule: React.FC<SocialEcosystemProps> = ({
     }
   };
 
+  const handleUseMusicForReel = useCallback(
+    (track: AudioTrack) => {
+      if (!isAuthenticated) {
+        if (onOpenAuthModal) onOpenAuthModal();
+        else window.dispatchEvent(new CustomEvent('metfa_open_auth_modal'));
+        return;
+      }
+      const rightsCheck = verifyTrackSelectionAllowed(track);
+      if (!rightsCheck.canSelect) {
+        return;
+      }
+      setEditorInitialVideo(null);
+      setEditorInitialAudio(track);
+      setIsCreateReelOpen(true);
+    },
+    [isAuthenticated, onOpenAuthModal]
+  );
+
+  const handleUseMusicForPost = useCallback(
+    (track: AudioTrack) => {
+      if (!isAuthenticated) {
+        if (onOpenAuthModal) onOpenAuthModal();
+        else window.dispatchEvent(new CustomEvent('metfa_open_auth_modal'));
+        return;
+      }
+      const rightsCheck = verifyTrackSelectionAllowed(track);
+      if (!rightsCheck.canSelect) {
+        return;
+      }
+      setEditorInitialVideo(null);
+      setEditorInitialAudio(track);
+      setIsCreatePostOpen(true);
+    },
+    [isAuthenticated, onOpenAuthModal]
+  );
+
   return (
     <div className="w-full h-full flex flex-col flex-1 min-h-0 relative overflow-hidden">
       {/* Sub-view switcher based on currentTab */}
@@ -638,6 +674,8 @@ export const SocialEcosystemModule: React.FC<SocialEcosystemProps> = ({
           isLoadingPosts={isLoadingPosts}
           onOpenReel={handleOpenReel}
           onViewProfile={onViewProfile}
+          onUseMusic={handleUseMusicForReel}
+          onUseMusicForPost={handleUseMusicForPost}
           onClearSharedPost={() => {
             setTargetSharedPostId(null);
             if (typeof window !== 'undefined' && window.location.hash.startsWith('#post')) {
@@ -682,19 +720,8 @@ export const SocialEcosystemModule: React.FC<SocialEcosystemProps> = ({
             }
             setIsCreateReelOpen(true);
           }}
-          onUseMusic={(track) => {
-            if (!isAuthenticated) {
-              if (onOpenAuthModal) onOpenAuthModal();
-              else window.dispatchEvent(new CustomEvent('metfa_open_auth_modal'));
-              return;
-            }
-            const rightsCheck = verifyTrackSelectionAllowed(track);
-            if (!rightsCheck.canSelect) {
-              return;
-            }
-            setEditorInitialAudio(track);
-            setIsCreateReelOpen(true);
-          }}
+          onUseMusic={handleUseMusicForReel}
+          onUseMusicForPost={handleUseMusicForPost}
         />
       )}
 
@@ -911,6 +938,7 @@ export const SocialEcosystemModule: React.FC<SocialEcosystemProps> = ({
                 title: result.name.replace(/\.[^/.]+$/, ''),
                 audioUrl: result.dataUrl,
                 duration: Math.round(result.durationSeconds),
+                allowReuse: true,
               });
               if (soundTrack) {
                 setEditorInitialAudio(soundTrack);

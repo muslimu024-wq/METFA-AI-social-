@@ -51,6 +51,7 @@ export function getSupportedVideoMimeType(hasAudio = true): string {
 export interface VideoFormatAnalysis {
   container: 'mp4' | 'webm' | 'quicktime' | 'ogg' | 'unknown';
   detectedCodec: 'h264' | 'hevc' | 'av1' | 'vp8' | 'vp9' | 'unknown';
+  hasAudioTrack: boolean | null;
   mimeType: string;
   recommendedBlobType: string;
   canPlayLikely: boolean;
@@ -60,10 +61,14 @@ export interface VideoFormatAnalysis {
 }
 
 /**
- * Helper to scan an ISO-BMFF (MP4/MOV) buffer for the `moov` box and extract video sample entry fourCC.
+ * Helper to scan an ISO-BMFF (MP4/MOV) buffer for the `moov` box and extract video sample entry fourCC
+ * as well as audio track presence (`soun` handler or common audio sample entries).
  * Strictly searches within the `moov` container, eliminating false positives from compressed `mdat` payload.
  */
-function extractIsoBmffCodec(bytes: Uint8Array): 'h264' | 'hevc' | 'av1' | 'vp9' | 'unknown' {
+function extractIsoBmffInfo(bytes: Uint8Array): {
+  codec: 'h264' | 'hevc' | 'av1' | 'vp9' | 'unknown';
+  hasAudio: boolean | null;
+} {
   let str = '';
   const CHUNK_SIZE = 8192;
   for (let i = 0; i < bytes.length; i += CHUNK_SIZE) {
@@ -73,30 +78,47 @@ function extractIsoBmffCodec(bytes: Uint8Array): 'h264' | 'hevc' | 'av1' | 'vp9'
 
   const moovIdx = str.indexOf('moov');
   if (moovIdx === -1) {
-    return 'unknown';
+    return { codec: 'unknown', hasAudio: null };
   }
 
   // Only scan from moov box onwards
   const moovStr = str.slice(moovIdx);
 
+  let codec: 'h264' | 'hevc' | 'av1' | 'vp9' | 'unknown' = 'unknown';
   if (moovStr.includes('avc1') || moovStr.includes('avc3') || moovStr.includes('dva1') || moovStr.includes('dvav')) {
-    return 'h264';
-  }
-  if (moovStr.includes('hvc1') || moovStr.includes('hev1') || moovStr.includes('dvh1') || moovStr.includes('dvhe')) {
-    return 'hevc';
-  }
-  if (moovStr.includes('av01')) {
-    return 'av1';
-  }
-  if (moovStr.includes('vp09')) {
-    return 'vp9';
+    codec = 'h264';
+  } else if (moovStr.includes('hvc1') || moovStr.includes('hev1') || moovStr.includes('dvh1') || moovStr.includes('dvhe')) {
+    codec = 'hevc';
+  } else if (moovStr.includes('av01')) {
+    codec = 'av1';
+  } else if (moovStr.includes('vp09')) {
+    codec = 'vp9';
   }
 
-  return 'unknown';
+  const hasAudioMarkers =
+    moovStr.includes('soun') ||
+    moovStr.includes('mp4a') ||
+    moovStr.includes('Opus') ||
+    moovStr.includes('ac-3') ||
+    moovStr.includes('ec-3') ||
+    moovStr.includes('alac') ||
+    moovStr.includes('lpcm') ||
+    moovStr.includes('sowt') ||
+    moovStr.includes('twos') ||
+    moovStr.includes('samr');
+
+  let hasAudio: boolean | null = null;
+  if (hasAudioMarkers) {
+    hasAudio = true;
+  } else if (codec !== 'unknown' || moovStr.includes('vide')) {
+    hasAudio = false;
+  }
+
+  return { codec, hasAudio };
 }
 
 /**
- * Inspects actual file container and video codec from binary headers (head and tail).
+ * Inspects actual file container, video codec, and audio presence from binary headers (head and tail).
  * Distinguishes genuine unsupported codecs (e.g. HEVC/H.265) from false rejections.
  */
 export async function inspectVideoFileFormat(fileOrBlob: File | Blob): Promise<VideoFormatAnalysis> {
@@ -106,9 +128,11 @@ export async function inspectVideoFileFormat(fileOrBlob: File | Blob): Promise<V
 
   let container: 'mp4' | 'webm' | 'quicktime' | 'ogg' | 'unknown' = 'unknown';
   let detectedCodec: 'h264' | 'hevc' | 'av1' | 'vp8' | 'vp9' | 'unknown' = 'unknown';
+  let hasAudioTrack: boolean | null = null;
 
   try {
-    const slice = fileOrBlob.slice(0, 131072);
+    const headSize = Math.min(fileOrBlob.size, 262144);
+    const slice = fileOrBlob.slice(0, headSize);
     const buffer = await slice.arrayBuffer();
     const bytes = new Uint8Array(buffer);
 
@@ -116,14 +140,34 @@ export async function inspectVideoFileFormat(fileOrBlob: File | Blob): Promise<V
     if (bytes.length >= 4 && bytes[0] === 0x1A && bytes[1] === 0x45 && bytes[2] === 0xDF && bytes[3] === 0xA3) {
       container = 'webm';
       let binStr = '';
-      for (let i = 0; i < Math.min(bytes.length, 32768); i++) {
-        binStr += String.fromCharCode(bytes[i]);
+      const CHUNK_SIZE = 8192;
+      for (let i = 0; i < bytes.length; i += CHUNK_SIZE) {
+        const chunk = bytes.subarray(i, Math.min(i + CHUNK_SIZE, bytes.length));
+        binStr += String.fromCharCode.apply(null, chunk as any);
       }
       if (binStr.includes('V_VP9')) detectedCodec = 'vp9';
       else if (binStr.includes('V_VP8')) detectedCodec = 'vp8';
       else if (binStr.includes('V_AV1')) detectedCodec = 'av1';
       else if (binStr.includes('V_MPEG4/ISO/AVC')) detectedCodec = 'h264';
       else detectedCodec = 'vp8';
+
+      if (
+        binStr.includes('A_OPUS') ||
+        binStr.includes('A_VORBIS') ||
+        binStr.includes('A_AAC') ||
+        binStr.includes('A_FLAC') ||
+        binStr.includes('A_PCM') ||
+        binStr.includes('A_MPEG')
+      ) {
+        hasAudioTrack = true;
+      } else if (
+        binStr.includes('V_VP9') ||
+        binStr.includes('V_VP8') ||
+        binStr.includes('V_AV1') ||
+        binStr.includes('V_MPEG4')
+      ) {
+        hasAudioTrack = false;
+      }
     } else {
       // 2. Check for MP4 / ISO-BMFF / QuickTime (look for 'ftyp')
       let binStr = '';
@@ -148,17 +192,22 @@ export async function inspectVideoFileFormat(fileOrBlob: File | Blob): Promise<V
         container = 'webm';
       }
 
-      // Check for video codec strictly within moov box in head slice
-      detectedCodec = extractIsoBmffCodec(bytes);
+      // Check for video codec & audio track strictly within moov box in head slice
+      const headInfo = extractIsoBmffInfo(bytes);
+      detectedCodec = headInfo.codec;
+      hasAudioTrack = headInfo.hasAudio;
 
-      // If moov was not in the head 128KB (typical for Android camera recordings where moov is at file end), check tail 256KB
-      if (detectedCodec === 'unknown' && fileOrBlob.size > 131072) {
+      // If moov was not in the head slice (typical for Android camera recordings where moov is at file end), check tail 512KB
+      if ((detectedCodec === 'unknown' || hasAudioTrack === null) && fileOrBlob.size > headSize) {
         try {
-          const tailSlice = fileOrBlob.slice(Math.max(0, fileOrBlob.size - 262144));
+          const tailSlice = fileOrBlob.slice(Math.max(0, fileOrBlob.size - 524288));
           const tailBuf = await tailSlice.arrayBuffer();
-          const tailCodec = extractIsoBmffCodec(new Uint8Array(tailBuf));
-          if (tailCodec !== 'unknown') {
-            detectedCodec = tailCodec;
+          const tailInfo = extractIsoBmffInfo(new Uint8Array(tailBuf));
+          if (detectedCodec === 'unknown' && tailInfo.codec !== 'unknown') {
+            detectedCodec = tailInfo.codec;
+          }
+          if (hasAudioTrack === null && tailInfo.hasAudio !== null) {
+            hasAudioTrack = tailInfo.hasAudio;
           }
         } catch {}
       }
@@ -228,6 +277,7 @@ export async function inspectVideoFileFormat(fileOrBlob: File | Blob): Promise<V
   return {
     container,
     detectedCodec,
+    hasAudioTrack,
     mimeType: reportedType || recommendedBlobType,
     recommendedBlobType,
     canPlayLikely,
@@ -243,20 +293,23 @@ export async function inspectVideoFileFormat(fileOrBlob: File | Blob): Promise<V
  */
 export function loadVideoMetadata(fileOrUrl: File | Blob | string): Promise<VideoMetadata> {
   return new Promise((resolve, reject) => {
+    const isBlobOrFile = typeof fileOrUrl !== 'string';
+    const url = isBlobOrFile ? createSafeVideoBlobUrl(fileOrUrl) : fileOrUrl;
+
     const video = document.createElement('video');
-    video.preload = 'metadata';
+    video.preload = isBlobOrFile ? 'auto' : 'metadata';
     video.muted = true;
     video.playsInline = true;
     (video as any).webkitPlaysInline = true;
 
-    const isBlobOrFile = typeof fileOrUrl !== 'string';
-    const url = isBlobOrFile ? createSafeVideoBlobUrl(fileOrUrl) : fileOrUrl;
-
     let isSettled = false;
     let timeoutId: any = null;
+    let probeTimer: any = null;
+    let probeStarted = false;
 
     const cleanup = () => {
       if (timeoutId) clearTimeout(timeoutId);
+      if (probeTimer) clearTimeout(probeTimer);
       video.onloadedmetadata = null;
       video.onloadeddata = null;
       video.oncanplay = null;
@@ -264,97 +317,128 @@ export function loadVideoMetadata(fileOrUrl: File | Blob | string): Promise<Vide
       video.ontimeupdate = null;
       video.onseeked = null;
       video.ondurationchange = null;
+      try {
+        video.pause();
+        video.removeAttribute('src');
+        video.load();
+      } catch {}
+    };
+
+    const readSeekableEnd = (): number => {
+      if (video.seekable && video.seekable.length > 0) {
+        try {
+          const sEnd = video.seekable.end(video.seekable.length - 1);
+          if (isFinite(sEnd) && !isNaN(sEnd) && sEnd > 0) {
+            return sEnd;
+          }
+        } catch {}
+      }
+      return 0;
     };
 
     const finish = (finalDuration: number) => {
       if (isSettled) return;
       isSettled = true;
-      cleanup();
 
-      const safeDuration = isFinite(finalDuration) && !isNaN(finalDuration) && finalDuration > 0
-        ? finalDuration
-        : 0;
+      const safeDuration =
+        isFinite(finalDuration) && !isNaN(finalDuration) && finalDuration > 0
+          ? finalDuration
+          : 0;
+      const width = video.videoWidth || 0;
+      const height = video.videoHeight || 0;
+
+      cleanup();
 
       resolve({
         duration: safeDuration,
-        width: video.videoWidth || 640,
-        height: video.videoHeight || 480,
+        width,
+        height,
         videoUrl: url,
       });
     };
 
-    const inspectDuration = () => {
-      // 1. Check seekable range first (most accurate for Android camera recordings with Infinity duration)
-      if (video.seekable && video.seekable.length > 0) {
-        try {
-          const sEnd = video.seekable.end(video.seekable.length - 1);
-          if (isFinite(sEnd) && sEnd > 0) {
-            finish(sEnd);
-            return;
-          }
-        } catch {}
+    const tryResolveFiniteDuration = (): number => {
+      if (isFinite(video.duration) && !isNaN(video.duration) && video.duration > 0) {
+        return video.duration;
       }
+      const sEnd = readSeekableEnd();
+      if (sEnd > 0) return sEnd;
+      return 0;
+    };
 
-      const d = video.duration;
-      if (isFinite(d) && !isNaN(d) && d > 0) {
-        finish(d);
+    const inspectDuration = () => {
+      if (isSettled) return;
+
+      const immediate = tryResolveFiniteDuration();
+      if (immediate > 0) {
+        finish(immediate);
         return;
       }
 
-      // 2. Android camera recording duration recovery: listen for durationchange
-      let probeTimer: any = null;
+      if (probeStarted) return;
+      probeStarted = true;
+
       const onDiscovered = () => {
-        if (probeTimer) clearTimeout(probeTimer);
-        video.ondurationchange = null;
-        if (isFinite(video.duration) && video.duration > 0) {
-          finish(video.duration);
-        } else if (video.seekable && video.seekable.length > 0) {
-          try {
-            const sEnd = video.seekable.end(video.seekable.length - 1);
-            if (isFinite(sEnd) && sEnd > 0) {
-              finish(sEnd);
-              return;
-            }
-          } catch {}
-          finish(0);
-        } else {
-          finish(0);
+        if (isSettled) return;
+        const resolved = tryResolveFiniteDuration();
+        if (resolved > 0) {
+          finish(resolved);
+          return;
+        }
+        // After seek-to-end completes on MediaRecorder WebM without EBML Duration,
+        // currentTime reflects the exact decoded end timestamp.
+        if (
+          isFinite(video.currentTime) &&
+          !isNaN(video.currentTime) &&
+          video.currentTime > 0 &&
+          video.currentTime < 86400
+        ) {
+          finish(video.currentTime);
         }
       };
 
       video.ondurationchange = onDiscovered;
+      video.onseeked = onDiscovered;
+
+      // Probe WebM/Android Infinity duration cleanly by seeking to end of stream
+      try {
+        video.currentTime = 1e7;
+      } catch {}
+
       probeTimer = setTimeout(() => {
-        video.ondurationchange = null;
         if (!isSettled) {
-          if (isFinite(video.duration) && video.duration > 0) {
-            finish(video.duration);
-          } else if (video.seekable && video.seekable.length > 0) {
-            try {
-              const sEnd = video.seekable.end(video.seekable.length - 1);
-              if (isFinite(sEnd) && sEnd > 0) {
-                finish(sEnd);
-                return;
-              }
-            } catch {}
-            finish(0);
+          const resolved = tryResolveFiniteDuration();
+          if (resolved > 0) {
+            finish(resolved);
+          } else if (
+            isFinite(video.currentTime) &&
+            !isNaN(video.currentTime) &&
+            video.currentTime > 0 &&
+            video.currentTime < 86400
+          ) {
+            finish(video.currentTime);
           } else {
             finish(0);
           }
         }
-      }, 1000);
+      }, 8000);
     };
 
     // Attach listeners BEFORE setting video.src to eliminate race conditions
     video.onloadedmetadata = inspectDuration;
-    video.onloadeddata = () => { if (!isSettled) inspectDuration(); };
-    video.oncanplay = () => { if (!isSettled) inspectDuration(); };
+    video.onloadeddata = () => {
+      if (!isSettled && !probeStarted) inspectDuration();
+    };
+    video.oncanplay = () => {
+      if (!isSettled && !probeStarted) inspectDuration();
+    };
 
     video.onerror = () => {
       if (isSettled) return;
       isSettled = true;
+      const err = video.error;
       cleanup();
 
-      const err = video.error;
       let detailedMessage = 'Could not inspect video metadata.';
       if (err) {
         if (err.code === 3) {
@@ -373,7 +457,10 @@ export function loadVideoMetadata(fileOrUrl: File | Blob | string): Promise<Vide
     // 25-second bounded safety timeout to allow large high-resolution video files to load on mobile devices
     timeoutId = setTimeout(() => {
       if (!isSettled) {
-        if (video.videoWidth > 0 || (isFinite(video.duration) && video.duration > 0)) {
+        const resolved = tryResolveFiniteDuration();
+        if (resolved > 0) {
+          finish(resolved);
+        } else if (video.videoWidth > 0) {
           inspectDuration();
         } else {
           isSettled = true;
@@ -453,9 +540,15 @@ export async function renderProcessedVideo(options: RenderVideoOptions): Promise
   } = options;
 
   return new Promise(async (resolve, reject) => {
-    let animationFrameId: number;
+    let animationFrameId = 0;
     let audioCtx: AudioContext | null = null;
     let recorder: MediaRecorder | null = null;
+    let canvas: HTMLCanvasElement | null = null;
+    let canvasStream: MediaStream | null = null;
+    let finalStream: MediaStream | null = null;
+    let destStream: MediaStream | null = null;
+    let sourceNode: MediaElementAudioSourceNode | null = null;
+    let destinationNode: MediaStreamAudioDestinationNode | null = null;
     let retryBlobUrl: string | null = null;
     let hasStopped = false;
     let isRecordingFinalized = false;
@@ -473,25 +566,75 @@ export async function renderProcessedVideo(options: RenderVideoOptions): Promise
       document.body.appendChild(video);
     }
 
+    const stopStreamTracks = (stream: MediaStream | null) => {
+      if (!stream) return;
+      try {
+        stream.getTracks().forEach((track) => {
+          try {
+            track.stop();
+          } catch {}
+        });
+      } catch {}
+    };
+
     const cleanupResources = () => {
       cancelAnimationFrame(animationFrameId);
+      if (recorder && recorder.state !== 'inactive') {
+        try {
+          recorder.ondataavailable = null;
+          recorder.onerror = null;
+          recorder.onstop = null;
+          recorder.stop();
+        } catch {}
+      }
+      recorder = null;
+      stopStreamTracks(finalStream);
+      stopStreamTracks(canvasStream);
+      stopStreamTracks(destStream);
+      finalStream = null;
+      canvasStream = null;
+      destStream = null;
       try {
+        sourceNode?.disconnect();
+      } catch {}
+      try {
+        destinationNode?.disconnect();
+      } catch {}
+      sourceNode = null;
+      destinationNode = null;
+      try {
+        video.onloadedmetadata = null;
+        video.oncanplay = null;
+        video.onloadeddata = null;
+        video.onerror = null;
+        video.onended = null;
         video.pause();
+        video.removeAttribute('src');
+        video.load();
       } catch {}
       if (video.parentNode) {
         try {
           video.parentNode.removeChild(video);
         } catch {}
       }
+      if (canvas) {
+        try {
+          canvas.width = 0;
+          canvas.height = 0;
+        } catch {}
+        canvas = null;
+      }
       if (audioCtx && audioCtx.state !== 'closed') {
         try {
-          audioCtx.close();
+          audioCtx.close().catch(() => {});
         } catch {}
       }
+      audioCtx = null;
       if (retryBlobUrl) {
         try {
           URL.revokeObjectURL(retryBlobUrl);
         } catch {}
+        retryBlobUrl = null;
       }
     };
 
@@ -631,7 +774,7 @@ export async function renderProcessedVideo(options: RenderVideoOptions): Promise
     const targetDuration = isFinite(actualEnd) ? Math.max(0.2, actualEnd - actualStart) : 0;
 
     // Configure Canvas Dimensions based on operation
-    const canvas = document.createElement('canvas');
+    canvas = document.createElement('canvas');
     let targetWidth = origWidth;
     let targetHeight = origHeight;
 
@@ -670,8 +813,9 @@ export async function renderProcessedVideo(options: RenderVideoOptions): Promise
         if (audioCtx.state === 'suspended') {
           audioCtx.resume().catch(() => {});
         }
-        const sourceNode = audioCtx.createMediaElementSource(video);
-        const destinationNode = audioCtx.createMediaStreamDestination();
+        sourceNode = audioCtx.createMediaElementSource(video);
+        destinationNode = audioCtx.createMediaStreamDestination();
+        destStream = destinationNode.stream;
 
         if (operation === 'clean_audio') {
           // 1. Highpass filter to cut low background hum (air conditioning, rumble)
@@ -723,27 +867,35 @@ export async function renderProcessedVideo(options: RenderVideoOptions): Promise
     }
 
     // Capture Canvas Stream
-    const canvasStream = canvas.captureStream(30); // 30 fps
-    const finalStream = new MediaStream();
+    canvasStream = canvas.captureStream(30); // 30 fps
+    finalStream = new MediaStream();
 
-    canvasStream.getVideoTracks().forEach((track) => finalStream.addTrack(track));
+    canvasStream.getVideoTracks().forEach((track) => finalStream!.addTrack(track));
     if (audioStreamTrack) {
       finalStream.addTrack(audioStreamTrack);
     }
 
     const mimeType = getSupportedVideoMimeType(Boolean(audioStreamTrack));
     const recordedChunks: Blob[] = [];
+    const targetBitrate = 2_500_000;
 
     try {
       recorder = new MediaRecorder(finalStream, {
         mimeType,
-        videoBitsPerSecond: 2500000,
+        videoBitsPerSecond: targetBitrate,
       });
-    } catch (recInitErr) {
+    } catch {
       try {
-        recorder = new MediaRecorder(finalStream, { mimeType: 'video/webm' });
+        recorder = new MediaRecorder(finalStream, {
+          mimeType: 'video/webm',
+          videoBitsPerSecond: targetBitrate,
+        });
       } catch {
-        recorder = new MediaRecorder(finalStream);
+        try {
+          recorder = new MediaRecorder(finalStream, { videoBitsPerSecond: targetBitrate });
+        } catch {
+          recorder = new MediaRecorder(finalStream);
+        }
       }
     }
 

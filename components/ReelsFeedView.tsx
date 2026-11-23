@@ -168,6 +168,7 @@ interface ReelsFeedViewProps {
   onNavigateTab?: (tabId: string) => void;
   onViewProfile?: (userId: string) => void;
   onUseMusic?: (track: AudioTrack) => void;
+  onUseMusicForPost?: (track: AudioTrack) => void;
 }
 
 export const ReelsFeedView: React.FC<ReelsFeedViewProps> = ({
@@ -189,6 +190,7 @@ export const ReelsFeedView: React.FC<ReelsFeedViewProps> = ({
   onNavigateTab,
   onViewProfile,
   onUseMusic,
+  onUseMusicForPost,
 }) => {
   const { user: authUser } = useAuth();
   // Immersive Reels Overlay Feed Filters & Search
@@ -2347,6 +2349,7 @@ export const ReelsFeedView: React.FC<ReelsFeedViewProps> = ({
             track={inspectingAudioTrack}
             onClose={() => setInspectingAudioTrack(null)}
             onSelectTrack={onUseMusic}
+            onSelectTrackForPost={onUseMusicForPost}
           />
         </Suspense>
       )}

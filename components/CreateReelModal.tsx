@@ -38,9 +38,13 @@ import { compressImageDataUrl } from '../utils/storageUtils';
 import { createPersistentReel } from '../services/reelService';
 import {
   uploadMediaItem,
-  validateAndPrepareVideoFile,
   UploadProgressInfo,
 } from '../services/storageService';
+import {
+  prepareVideoForUpload,
+  VideoQualityMode,
+} from '../services/videoPreparationService';
+import { getPreferredTranslationLanguage } from '../utils/translationCache';
 import {
   fetchCreatorVideoSeries,
   createCreatorVideoSeries,
@@ -65,6 +69,7 @@ interface CreateReelModalProps {
   initialVideoSrc?: string;
   initialAudioTrack?: AudioTrack | null;
   onOpenAiEditor?: () => void;
+  qualityMode?: VideoQualityMode;
 }
 
 export const CreateReelModal: React.FC<CreateReelModalProps> = ({
@@ -75,6 +80,7 @@ export const CreateReelModal: React.FC<CreateReelModalProps> = ({
   initialVideoSrc,
   initialAudioTrack = null,
   onOpenAiEditor,
+  qualityMode = 'auto' as VideoQualityMode,
 }) => {
   const [title, setTitle] = useState('');
   const [caption, setCaption] = useState('');
@@ -96,6 +102,7 @@ export const CreateReelModal: React.FC<CreateReelModalProps> = ({
   const [thumbnailSrc, setThumbnailSrc] = useState('');
   const [duration, setDuration] = useState(0);
   const [selectedAudioTrack, setSelectedAudioTrack] = useState<AudioTrack | null>(initialAudioTrack);
+  const [allowOriginalAudioReuse, setAllowOriginalAudioReuse] = useState(false);
   const [visibility, setVisibility] = useState<PostAudience>(() =>
     normalizeDefaultPostAudience(userProfile?.defaultPostAudience)
   );
@@ -138,6 +145,7 @@ export const CreateReelModal: React.FC<CreateReelModalProps> = ({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const uploadAbortRef = useRef<AbortController | null>(null);
   const publishAbortRef = useRef<AbortController | null>(null);
+  const rawSourceFileRef = useRef<File | null>(null);
   const uploadInFlightRef = useRef<boolean>(false);
   const activeUploadIdRef = useRef<number>(0);
   const blobUrlRef = useRef<string | null>(null);
@@ -198,6 +206,7 @@ export const CreateReelModal: React.FC<CreateReelModalProps> = ({
       setFadeIn(false);
       setFadeOut(false);
       setShowAudioMixer(false);
+      setAllowOriginalAudioReuse(false);
       setVisibility(normalizeDefaultPostAudience(userProfile?.defaultPostAudience));
       setUploadError(null);
       setPublishError(null);
@@ -236,6 +245,7 @@ export const CreateReelModal: React.FC<CreateReelModalProps> = ({
         );
       } else {
         setVideoFile(null);
+        rawSourceFileRef.current = null;
         setVideoSrc('');
         setUploadedVideoUrl(null);
         setUploadedVideoMeta(null);
@@ -342,6 +352,7 @@ export const CreateReelModal: React.FC<CreateReelModalProps> = ({
         return;
       }
 
+      const isBn = getPreferredTranslationLanguage() === 'bn';
       const uploadToken = ++activeUploadIdRef.current;
       uploadInFlightRef.current = true;
       const controller = new AbortController();
@@ -352,7 +363,7 @@ export const CreateReelModal: React.FC<CreateReelModalProps> = ({
       setUploadedVideoUrl(null);
       setUploadPhase('uploading');
       setUploadPercent(5);
-      setUploadStageLabel('Uploading video...');
+      setUploadStageLabel(isBn ? 'ভিডিও আপলোড হচ্ছে...' : 'Uploading video...');
 
       try {
         const result = await uploadMediaItem(fileToUpload, {
@@ -366,19 +377,27 @@ export const CreateReelModal: React.FC<CreateReelModalProps> = ({
             if (info.stage === 'preparing') {
               setUploadPhase('uploading');
               setUploadPercent(info.percent);
-              setUploadStageLabel(`Preparing video... ${info.percent}%`);
+              setUploadStageLabel(
+                isBn
+                  ? `আপলোডের জন্য প্রস্তুত হচ্ছে... ${info.percent}%`
+                  : `Preparing video... ${info.percent}%`
+              );
             } else if (info.stage === 'uploading') {
               setUploadPhase('uploading');
               setUploadPercent(info.percent);
-              setUploadStageLabel(`Uploading video... ${info.percent}%`);
+              setUploadStageLabel(
+                isBn
+                  ? `ভিডিও আপলোড হচ্ছে... ${info.percent}%`
+                  : `Uploading video... ${info.percent}%`
+              );
             } else if (info.stage === 'processing') {
               setUploadPhase('processing');
               setUploadPercent(info.percent);
-              setUploadStageLabel('Processing video...');
+              setUploadStageLabel(isBn ? 'ভিডিও প্রক্রিয়াকরণ হচ্ছে...' : 'Processing video...');
             } else if (info.stage === 'done') {
               setUploadPhase('ready');
               setUploadPercent(100);
-              setUploadStageLabel('Video uploaded and ready');
+              setUploadStageLabel(isBn ? 'ভিডিও আপলোডের জন্য প্রস্তুত' : 'Video uploaded and ready');
             }
           },
         });
@@ -388,7 +407,7 @@ export const CreateReelModal: React.FC<CreateReelModalProps> = ({
         setUploadedVideoUrl(result.url);
         setUploadPhase('ready');
         setUploadPercent(100);
-        setUploadStageLabel('Video uploaded and ready');
+        setUploadStageLabel(isBn ? 'ভিডিও আপলোডের জন্য প্রস্তুত' : 'Video uploaded and ready');
       } catch (err: any) {
         if (activeUploadIdRef.current !== uploadToken) return;
         if (err?.name === 'AbortError' || controller.signal.aborted) {
@@ -398,7 +417,12 @@ export const CreateReelModal: React.FC<CreateReelModalProps> = ({
           return;
         }
         setUploadPhase('error');
-        setUploadError(err?.message || 'Video upload failed. Please check your connection and retry.');
+        setUploadError(
+          err?.message ||
+            (isBn
+              ? 'ভিডিও আপলোড ব্যর্থ হয়েছে। সংযোগ যাচাই করে আবার চেষ্টা করুন।'
+              : 'Video upload failed. Please check your connection and retry.')
+        );
       } finally {
         if (activeUploadIdRef.current === uploadToken) {
           uploadInFlightRef.current = false;
@@ -411,6 +435,87 @@ export const CreateReelModal: React.FC<CreateReelModalProps> = ({
     [userProfile?.id, visibility]
   );
 
+  const prepareAndUploadSourceFile = useCallback(
+    async (pickedFile: File) => {
+      if (uploadInFlightRef.current) {
+        return;
+      }
+
+      const isBn = getPreferredTranslationLanguage() === 'bn';
+      const prepToken = ++activeUploadIdRef.current;
+      const prepController = new AbortController();
+      uploadAbortRef.current = prepController;
+
+      rawSourceFileRef.current = pickedFile;
+      revokePreviewBlobUrl();
+      setVideoFile(null);
+      setVideoSrc('');
+      setUploadError(null);
+      setPublishError(null);
+      setUploadedVideoUrl(null);
+      setVideoPreviewNotice(null);
+      setDuration(0);
+      setUploadPhase('validating');
+      setUploadPercent(4);
+      setUploadStageLabel(isBn ? 'ভিডিও যাচাই করা হচ্ছে...' : 'Checking video...');
+
+      try {
+        const prepared = await prepareVideoForUpload(pickedFile, {
+          qualityMode,
+          signal: prepController.signal,
+          onProgress: (info) => {
+            if (activeUploadIdRef.current !== prepToken) return;
+            setUploadPhase('validating');
+            setUploadPercent(info.percent);
+            setUploadStageLabel(info.label);
+          },
+        });
+
+        if (activeUploadIdRef.current !== prepToken || prepController.signal.aborted) {
+          return;
+        }
+
+        const nextBlobUrl = URL.createObjectURL(prepared.uploadFile);
+        blobUrlRef.current = nextBlobUrl;
+
+        setVideoFile(prepared.uploadFile);
+        setVideoSrc(nextBlobUrl);
+        setUploadedVideoMeta({
+          fileName: prepared.fileName,
+          sizeBytes: prepared.sizeAfterBytes,
+          mimeType: prepared.mimeType,
+        });
+        if (prepared.inspection.durationSeconds > 0 && Number.isFinite(prepared.inspection.durationSeconds)) {
+          setDuration(Math.max(1, Math.round(prepared.inspection.durationSeconds)));
+        }
+
+        await runVideoUpload(prepared.uploadFile);
+      } catch (valErr: any) {
+        if (activeUploadIdRef.current !== prepToken) return;
+        if (valErr?.name === 'AbortError' || prepController.signal.aborted) {
+          setUploadPhase('idle');
+          setUploadPercent(0);
+          setUploadStageLabel('');
+          return;
+        }
+        setUploadPhase('error');
+        setUploadPercent(0);
+        setUploadStageLabel('');
+        setUploadError(
+          valErr?.message ||
+            (isBn
+              ? 'নির্বাচিত ভিডিওটি প্রস্তুত করা যায়নি।'
+              : 'Selected video could not be processed.')
+        );
+      } finally {
+        if (uploadAbortRef.current === prepController) {
+          uploadAbortRef.current = null;
+        }
+      }
+    },
+    [qualityMode, revokePreviewBlobUrl, runVideoUpload]
+  );
+
   if (!isOpen) return null;
 
   const handleVideoUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -419,7 +524,7 @@ export const CreateReelModal: React.FC<CreateReelModalProps> = ({
     e.target.value = '';
     if (!pickedFile) return;
 
-    // Abort any prior active upload cleanly before starting the newly selected video
+    // Abort any prior active preparation/upload cleanly before starting the newly selected video
     if (uploadAbortRef.current) {
       activeUploadIdRef.current += 1;
       uploadInFlightRef.current = false;
@@ -429,41 +534,18 @@ export const CreateReelModal: React.FC<CreateReelModalProps> = ({
       uploadAbortRef.current = null;
     }
 
-    revokePreviewBlobUrl();
-    setUploadError(null);
-    setPublishError(null);
-    setUploadedVideoUrl(null);
-    setVideoPreviewNotice(null);
-    setDuration(0);
-    setUploadPhase('validating');
-    setUploadPercent(0);
-    setUploadStageLabel('Validating selected video...');
-
-    try {
-      const prepared = await validateAndPrepareVideoFile(pickedFile);
-      const nextBlobUrl = URL.createObjectURL(prepared.file);
-      blobUrlRef.current = nextBlobUrl;
-
-      setVideoFile(prepared.file);
-      setVideoSrc(nextBlobUrl);
-      setUploadedVideoMeta({
-        fileName: prepared.file.name,
-        sizeBytes: prepared.sizeBytes,
-        mimeType: prepared.mimeType,
-      });
-
-      await runVideoUpload(prepared.file);
-    } catch (valErr: any) {
-      setUploadPhase('error');
-      setUploadPercent(0);
-      setUploadStageLabel('');
-      setUploadError(valErr?.message || 'Selected video could not be processed.');
-    }
+    await prepareAndUploadSourceFile(pickedFile);
   };
 
   const handleRetryUpload = () => {
-    if (!videoFile || uploadInFlightRef.current) return;
-    runVideoUpload(videoFile);
+    if (uploadInFlightRef.current) return;
+    if (videoFile) {
+      runVideoUpload(videoFile);
+      return;
+    }
+    if (rawSourceFileRef.current) {
+      prepareAndUploadSourceFile(rawSourceFileRef.current);
+    }
   };
 
   const handleCancelUpload = () => {
@@ -476,6 +558,7 @@ export const CreateReelModal: React.FC<CreateReelModalProps> = ({
       uploadAbortRef.current = null;
     }
     revokePreviewBlobUrl();
+    rawSourceFileRef.current = null;
     setVideoFile(null);
     setVideoSrc('');
     setUploadedVideoUrl(null);
@@ -530,16 +613,16 @@ export const CreateReelModal: React.FC<CreateReelModalProps> = ({
   const handleVideoLoadedMetadata = (e: React.SyntheticEvent<HTMLVideoElement>) => {
     const video = e.currentTarget;
     let d = video.duration;
-    if (!isFinite(d) || isNaN(d) || d <= 0) {
+    if (!Number.isFinite(d) || isNaN(d) || d <= 0) {
       if (video.seekable && video.seekable.length > 0) {
         try {
           const sEnd = video.seekable.end(video.seekable.length - 1);
-          if (isFinite(sEnd) && sEnd > 0) d = sEnd;
+          if (Number.isFinite(sEnd) && sEnd > 0) d = sEnd;
         } catch {}
       }
     }
-    if (isFinite(d) && !isNaN(d) && d > 0) {
-      setDuration(Math.round(d));
+    if (Number.isFinite(d) && !isNaN(d) && d > 0) {
+      setDuration(Math.max(1, Math.round(d)));
     }
   };
 
@@ -597,11 +680,10 @@ export const CreateReelModal: React.FC<CreateReelModalProps> = ({
 
       // Preserve canonical selectedAudioTrack without duplicating or re-uploading its audio file
       let resolvedTrack = selectedAudioTrack;
-      const finalDuration = duration > 0 ? duration : 15;
+      const finalDuration = duration > 0 ? duration : 0;
+      const shouldRecordUsageAfterPublish = Boolean(selectedAudioTrack);
 
-      if (resolvedTrack) {
-        recordTrackUsage(resolvedTrack.id);
-      } else {
+      if (!resolvedTrack) {
         resolvedTrack = createOriginalSoundRecord({
           userId: userProfile.id,
           username: userProfile.username,
@@ -610,6 +692,7 @@ export const CreateReelModal: React.FC<CreateReelModalProps> = ({
           videoSrc: uploadedVideoUrl || videoSrc,
           duration: finalDuration,
           title: `Original sound — @${userProfile.username.replace('@', '')}`,
+          allowReuse: allowOriginalAudioReuse,
         });
       }
 
@@ -704,6 +787,9 @@ export const CreateReelModal: React.FC<CreateReelModalProps> = ({
       }
 
       if (result.success && result.reel) {
+        if (shouldRecordUsageAfterPublish && resolvedTrack) {
+          recordTrackUsage(resolvedTrack.id);
+        }
         stopAudioPreview();
         revokePreviewBlobUrl();
         onReelCreated(result.reel);
@@ -865,7 +951,7 @@ export const CreateReelModal: React.FC<CreateReelModalProps> = ({
                         <span className="leading-snug">{uploadError}</span>
                       </div>
                       <div className="flex items-center justify-end gap-2">
-                        {videoFile && (
+                        {(videoFile || rawSourceFileRef.current) && (
                           <button
                             type="button"
                             data-testid="retry-video-upload-btn"
@@ -899,6 +985,7 @@ export const CreateReelModal: React.FC<CreateReelModalProps> = ({
                     playsInline
                     preload="metadata"
                     onLoadedMetadata={handleVideoLoadedMetadata}
+                    onDurationChange={handleVideoLoadedMetadata}
                     onPlay={stopAudioPreview}
                     onError={() =>
                       setVideoPreviewNotice(
@@ -1145,9 +1232,28 @@ export const CreateReelModal: React.FC<CreateReelModalProps> = ({
                   <p className="text-[10px] text-gray-500 text-center flex items-center justify-center gap-1">
                     <Radio className="w-3 h-3 text-amber-400" />
                     <span>
-                      Without music, your clip audio will be saved as "Original sound — @{userProfile.username.replace('@', '')}"
+                      Without music, your clip audio will be saved as &quot;Original sound — @{userProfile.username.replace('@', '')}&quot;
                     </span>
                   </p>
+                  <label className="mt-2 p-2.5 rounded-xl bg-gray-950/80 border border-gray-800 flex items-center justify-between gap-2 cursor-pointer select-none">
+                    <div className="min-w-0">
+                      <span className="text-[11px] font-bold text-gray-200 block">
+                        Allow others to reuse my original audio
+                      </span>
+                      <span className="text-[10px] text-gray-400 block">
+                        {allowOriginalAudioReuse
+                          ? 'Creators can attach your original audio to new Reels and Video Posts with attribution.'
+                          : 'Private to this Reel only — reuse is blocked until enabled.'}
+                      </span>
+                    </div>
+                    <input
+                      type="checkbox"
+                      data-testid="create-reel-allow-original-reuse-toggle"
+                      checked={allowOriginalAudioReuse}
+                      onChange={(e) => setAllowOriginalAudioReuse(e.target.checked)}
+                      className="rounded border-gray-700 text-teal-500 focus:ring-teal-500 shrink-0"
+                    />
+                  </label>
                 </div>
               )}
             </div>

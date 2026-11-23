@@ -10,6 +10,7 @@ import {
 } from '../services/postService';
 import { isSupabaseConfigured, supabase, getClientAuthToken } from '../services/supabaseClient';
 import { uploadMediaItem } from '../services/storageService';
+import { verifyTrackSelectionAllowed } from './audioStore';
 import { GUEST_AVATAR, sanitizeAvatarUrl } from '../services/authService';
 import { applySeriesRegistryHydrationToPost, attachContentToSeries } from '../services/seriesService';
 
@@ -514,6 +515,22 @@ export const createPostAsync = async (
 ): Promise<CommunityPost> => {
   let resolvedAuthorId = authorId;
   const postToSave = { ...post };
+
+  if (postToSave.audioTrack) {
+    const isSelfRecordedOriginal =
+      postToSave.audioTrack.track_type === 'original' &&
+      postToSave.audioTrack.user_id === (resolvedAuthorId || postToSave.author?.id) &&
+      Boolean(postToSave.videoSrc) &&
+      postToSave.audioTrack.audio_url === postToSave.videoSrc;
+    if (!isSelfRecordedOriginal) {
+      const rightsCheck = verifyTrackSelectionAllowed(postToSave.audioTrack);
+      if (!rightsCheck.canSelect) {
+        throw new Error(
+          rightsCheck.reason || 'Selected soundtrack is not eligible for reuse under current rights rules.'
+        );
+      }
+    }
+  }
 
   // 1. Upload Base64 or Blob video if present to get permanent HTTP URL
   if (postToSave.videoSrc && (postToSave.videoSrc.startsWith('data:') || postToSave.videoSrc.startsWith('blob:'))) {
