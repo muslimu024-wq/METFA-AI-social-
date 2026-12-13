@@ -66,48 +66,41 @@ export const V2VerifiedModule: React.FC = () => {
     setActionError(null);
 
     const token = await getClientAuthToken();
-    if (token) {
-      try {
-        const res = await fetch(`/api/v2/admin/approvals/${encodeURIComponent(itemId)}/decide`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${token}`,
-          },
-          body: JSON.stringify({
-            decision,
-            notes: decisionNotes,
-          }),
-        });
-        const data = await res.json().catch(() => null);
-        if (res.ok && data?.success) {
-          setActionSuccess(`Verification successfully marked as ${decision}. Audit record created.`);
-          setSelectedItem(null);
-          reloadData();
-          return;
-        } else if (!res.ok) {
-          setActionError(data?.error || `Server authorization error (${res.status}).`);
-          return;
-        }
-      } catch (err) {
-        console.warn('Network call failed, relying on engine state:', err);
-      }
+    if (!token) {
+      setActionError('Authentication required. Please sign in with an authorized operator account to submit verification decisions.');
+      return;
     }
 
-    const res = v2AdminEngine.decideApproval({
-      itemId,
-      decision,
-      actor_id: 'operator_current',
-      actor_role: 'ADMIN',
-      notes: decisionNotes,
-    });
+    try {
+      const res = await fetch(`/api/v2/admin/approvals/${encodeURIComponent(itemId)}/decide`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          decision,
+          notes: decisionNotes,
+        }),
+      });
+      const data = await res.json().catch(() => null);
+      if (res.ok && data?.success) {
+        setActionSuccess(`Verification successfully marked as ${decision}. Audit record created.`);
+        setSelectedItem(null);
+        reloadData();
+        return;
+      }
 
-    if (res.success) {
-      setActionSuccess(`Verification successfully marked as ${decision}.`);
-      setSelectedItem(null);
-      reloadData();
-    } else {
-      setActionError(res.error || 'Failed to submit decision.');
+      setActionError(
+        data?.error ||
+          (res.status === 501
+            ? 'Database-backed user verification is not yet enabled; live profile verification cannot be persistently granted or revoked.'
+            : `Server rejected decision (${res.status}). No verification changes were saved.`)
+      );
+    } catch (err: any) {
+      setActionError(
+        `Network error while submitting verification decision: ${err?.message || 'request failed'}. No changes were saved.`
+      );
     }
   };
 
@@ -160,13 +153,13 @@ export const V2VerifiedModule: React.FC = () => {
                 <h1 className="text-lg sm:text-xl font-bold text-slate-900 tracking-tight">
                   METFA Verified
                 </h1>
-                <span className="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-bold bg-purple-100 text-purple-800">
-                  <CheckCircle2 className="w-3 h-3 mr-1" />
-                  Live Gate
+                <span className="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-bold bg-amber-100 text-amber-800">
+                  <Lock className="w-3 h-3 mr-1" />
+                  DB Persistence Pending
                 </span>
               </div>
               <p className="text-xs text-slate-500">
-                Creator verification, identity validation, and authentic account tier badges
+                Creator verification queue — persistent user verification approval awaits Phase 2 database remediation
               </p>
             </div>
           </div>

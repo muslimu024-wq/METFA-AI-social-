@@ -14,7 +14,7 @@ CREATE TABLE IF NOT EXISTS public.profiles (
   bio TEXT DEFAULT 'AI Creator & Visual Explorer on Metfa Social.',
   location TEXT DEFAULT 'Global Creator',
   website TEXT,
-  is_verified BOOLEAN DEFAULT true,
+  is_verified BOOLEAN DEFAULT false,
   stats JSONB DEFAULT '{"postsCount": 0, "followersCount": 142, "followingCount": 68, "totalLikes": 1240, "reelsCount": 0}'::jsonb,
   created_at TIMESTAMPTZ DEFAULT NOW(),
   updated_at TIMESTAMPTZ DEFAULT NOW()
@@ -56,6 +56,42 @@ BEFORE UPDATE ON public.profiles
 FOR EACH ROW
 EXECUTE FUNCTION public.handle_updated_at();
 
+-- 6B. Trigger to prevent non-privileged clients from self-promoting or overwriting is_verified
+CREATE OR REPLACE FUNCTION public.protect_profile_is_verified()
+RETURNS TRIGGER AS $$
+DECLARE
+  v_jwt_role TEXT := COALESCE(NULLIF(current_setting('request.jwt.claim.role', true), ''), '');
+BEGIN
+  IF current_user NOT IN ('authenticated', 'anon') OR v_jwt_role = 'service_role' THEN
+    RETURN NEW;
+  END IF;
+
+  IF TG_OP = 'INSERT' THEN
+    IF NEW.is_verified IS TRUE THEN
+      RAISE EXCEPTION 'Forbidden: new user profiles cannot self-assign verified status';
+    END IF;
+    NEW.is_verified := false;
+    RETURN NEW;
+  END IF;
+
+  IF TG_OP = 'UPDATE' THEN
+    IF NEW.is_verified IS TRUE AND OLD.is_verified IS NOT TRUE THEN
+      RAISE EXCEPTION 'Forbidden: users cannot self-promote verification status';
+    END IF;
+    NEW.is_verified := OLD.is_verified;
+    RETURN NEW;
+  END IF;
+
+  RETURN NEW;
+END;
+$$ LANGUAGE plpgsql SET search_path = public, pg_temp;
+
+DROP TRIGGER IF EXISTS on_profiles_protect_is_verified ON public.profiles;
+CREATE TRIGGER on_profiles_protect_is_verified
+BEFORE INSERT OR UPDATE ON public.profiles
+FOR EACH ROW
+EXECUTE FUNCTION public.protect_profile_is_verified();
+
 -- 7. Trigger to automatically create a profile entry when a new user signs up via OAuth/Auth
 CREATE OR REPLACE FUNCTION public.handle_new_user()
 RETURNS TRIGGER AS $$
@@ -94,7 +130,8 @@ BEGIN
     username,
     email,
     phone,
-    avatar_url
+    avatar_url,
+    is_verified
   )
   VALUES (
     NEW.id,
@@ -103,7 +140,8 @@ BEGIN
     raw_username,
     NEW.email,
     NEW.phone,
-    raw_avatar
+    raw_avatar,
+    false
   )
   ON CONFLICT (id) DO UPDATE
   SET
@@ -114,7 +152,7 @@ BEGIN
 
   RETURN NEW;
 END;
-$$ LANGUAGE plpgsql SECURITY DEFINER;
+$$ LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp;
 
 DROP TRIGGER IF EXISTS on_auth_user_created ON auth.users;
 CREATE TRIGGER on_auth_user_created

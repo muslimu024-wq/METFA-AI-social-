@@ -7,8 +7,7 @@ import {
   signInExistingUser,
   signInWithGoogleOAuth,
   supabaseSignOut,
-  fetchSupabaseProfile,
-  upsertSupabaseProfile,
+  upsertSupabaseProfileDetailed,
   mapSupabaseUserToAuthUser,
   GUEST_USER,
   GUEST_PROFILE,
@@ -18,6 +17,10 @@ import {
   getDefaultAvatar,
   sanitizeAvatarUrl,
   resendConfirmationEmail,
+  requestPhoneOtp as requestPhoneOtpService,
+  verifyPhoneOtp as verifyPhoneOtpService,
+  sendPasswordResetEmail,
+  updateAccountPassword,
 } from '../services/authService';
 import type { Session } from '@supabase/supabase-js';
 import { supabase, isSupabaseConfigured } from '../services/supabaseClient';
@@ -38,13 +41,33 @@ interface AuthContextType {
   activeIdentity: PostingIdentity;
   isAuthenticated: boolean;
   isSupabaseConnected: boolean;
+  isPasswordRecovery: boolean;
+  dismissPasswordRecovery: () => void;
   sessionToken: string | null;
   metfaId: string;
   authNotification: AuthNotification | null;
   clearAuthNotification: () => void;
+  profilePersistenceError?: string | null;
+  retryProfileSync?: () => Promise<void>;
   resendConfirmation: (email: string) => Promise<{ success: boolean; error?: string }>;
+  sendPasswordReset: (email: string) => Promise<{ success: boolean; error?: string }>;
+  completePasswordRecovery: (newPassword: string) => Promise<{ success: boolean; error?: string }>;
+  requestPhoneOtp: (params: {
+    phone: string;
+    isSignUp?: boolean;
+    fullName?: string;
+    username?: string;
+    avatar?: string;
+  }) => Promise<{ success: boolean; error?: string }>;
+  verifyPhoneOtp: (params: {
+    phone: string;
+    token: string;
+    fullName?: string;
+    username?: string;
+    avatar?: string;
+  }) => Promise<{ user: AuthUser; profile: UserProfile; error?: string; profilePersisted?: boolean; profilePersistenceError?: string }>;
   loginPhone: (phoneNumber: string, name: string, customUsername?: string, customAvatar?: string) => Promise<{ user: AuthUser; profile: UserProfile; error?: string }>;
-  loginGmail: (email: string, name: string, customAvatar?: string, customUsername?: string) => Promise<{ user: AuthUser; profile: UserProfile; error?: string }>;
+  loginGmail: (email: string, name: string, customAvatar?: string, customUsername?: string, password?: string) => Promise<{ user: AuthUser; profile: UserProfile; error?: string; profilePersisted?: boolean; profilePersistenceError?: string }>;
   saveProfileAndEnter: (params: {
     authMethod: 'gmail' | 'phone';
     identifier: string;
@@ -59,12 +82,14 @@ interface AuthContextType {
     isPendingConfirmation?: boolean;
     email?: string;
     message?: string;
+    profilePersisted?: boolean;
+    profilePersistenceError?: string;
   }>;
   signInUser: (params: {
     authMethod: 'gmail' | 'phone';
     identifier: string;
     password?: string;
-  }) => Promise<{ user: AuthUser; profile: UserProfile; error?: string }>;
+  }) => Promise<{ user: AuthUser; profile: UserProfile; error?: string; profilePersisted?: boolean; profilePersistenceError?: string }>;
   signInWithGoogle: (params?: { email?: string; fullName?: string; avatar?: string }) => Promise<{ url?: string; error?: string; user?: AuthUser; profile?: UserProfile }>;
   logout: () => Promise<void>;
   updateProfile: (profile: Partial<UserProfile>) => Promise<void>;
@@ -129,58 +154,39 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
   });
 
   const [authNotification, setAuthNotification] = useState<AuthNotification | null>(null);
+  const [profilePersistenceError, setProfilePersistenceError] = useState<string | null>(null);
+  const [isPasswordRecovery, setIsPasswordRecovery] = useState<boolean>(false);
   const lastResolvedUserIdRef = useRef<string | null>(null);
+  const inFlightSessionResolutionRef = useRef<{ userId: string; promise: Promise<void> } | null>(null);
 
   const clearAuthNotification = useCallback(() => {
     setAuthNotification(null);
+  }, []);
+
+  const dismissPasswordRecovery = useCallback(() => {
+    setIsPasswordRecovery(false);
   }, []);
 
   const resendConfirmation = useCallback(async (email: string) => {
     return resendConfirmationEmail(email);
   }, []);
 
-  const refreshAuth = useCallback(() => {
-    if (isSupabaseConnected) {
-      // Re-verify from Supabase session
-      supabase.auth.getSession().then(({ data: { session } }) => {
-        if (session?.user) {
-          mapSupabaseUserToAuthUser(session.user, session).then(({ authUser, userProfile: syncedProfile }) => {
-            setUser(authUser);
-            setUserProfile(syncedProfile);
-            const iden: PostingIdentity = {
-              type: 'personal',
-              id: authUser.id,
-              name: syncedProfile.name || authUser.name,
-              username: syncedProfile.username || authUser.username,
-              avatar: syncedProfile.avatar || authUser.avatar,
-              badge: syncedProfile.isVerified ? 'Verified Creator' : 'Creator',
-            };
-            setActiveIdentityState(iden);
-          });
-        } else {
-          setUser(GUEST_USER);
-          setUserProfile(GUEST_PROFILE);
-          const guestIden: PostingIdentity = {
-            type: 'personal',
-            id: GUEST_USER.id,
-            name: GUEST_USER.name,
-            username: GUEST_USER.username,
-            avatar: GUEST_USER.avatar,
-            badge: 'Guest',
-          };
-          setActiveIdentityState(guestIden);
-        }
-      });
-      return;
-    }
+  const sendPasswordReset = useCallback(async (email: string) => {
+    return sendPasswordResetEmail(email);
+  }, []);
 
-    const currentAuth = getActiveSSOUser();
-    const currentProf = getUserProfile();
-    const currentId = getActiveIdentity();
-    setUser(currentAuth);
-    setUserProfile(currentProf);
-    setActiveIdentityState(currentId);
-  }, [isSupabaseConnected]);
+  const completePasswordRecovery = useCallback(async (newPassword: string) => {
+    const res = await updateAccountPassword(newPassword);
+    if (res.success) {
+      setIsPasswordRecovery(false);
+      setAuthNotification({
+        type: 'success',
+        title: 'Password Updated',
+        message: 'Your account password has been updated securely.',
+      });
+    }
+    return res;
+  }, []);
 
   // Helper to resolve Supabase session and enforce Supabase-first single source of truth
   const resolveSupabaseSession = useCallback(async (session: Session | null) => {
@@ -191,73 +197,95 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       const realUserId = supabaseUser.id;
       console.log(`[METFA AUTH] Supabase user ID: ${realUserId}`);
 
-      // Detect account switch (either in-memory ref or persisted cache) and purge stale user caches
-      let cachedUserId: string | null = null;
-      try {
-        const cachedAuthRaw = localStorage.getItem('metfa_auth_user_v2');
-        if (cachedAuthRaw) {
-          cachedUserId = JSON.parse(cachedAuthRaw)?.id || null;
-        }
-      } catch {}
-
-      if (
-        (lastResolvedUserIdRef.current && lastResolvedUserIdRef.current !== realUserId) ||
-        (cachedUserId && cachedUserId !== realUserId)
-      ) {
-        console.log(`[METFA AUTH] Account switch detected (${lastResolvedUserIdRef.current || cachedUserId} -> ${realUserId}); purging user-scoped caches.`);
-        clearAllUserScopedCaches();
+      if (inFlightSessionResolutionRef.current?.userId === realUserId) {
+        return inFlightSessionResolutionRef.current.promise;
       }
-      lastResolvedUserIdRef.current = realUserId;
 
-      // Profile cache verification: cachedProfile.id === currentSupabaseUser.id
-      let resolvedProfile: UserProfile | null = null;
-      try {
-        const cachedRaw = localStorage.getItem('metfa_user_profile_v2');
-        if (cachedRaw) {
-          const parsed = JSON.parse(cachedRaw);
-          if (parsed && parsed.id === realUserId) {
-            console.log(`[METFA AUTH] Cached profile ID: ${parsed.id}`);
-            resolvedProfile = parsed;
-          } else if (parsed) {
-            console.log(`[METFA AUTH] Cache rejected because IDs differ: cached=${parsed?.id}, current=${realUserId}`);
-            localStorage.removeItem('metfa_user_profile_v2');
+      const resolutionPromise = (async () => {
+        // Detect account switch (either in-memory ref or persisted cache) and purge stale user caches
+        let cachedUserId: string | null = null;
+        try {
+          const cachedAuthRaw = localStorage.getItem('metfa_auth_user_v2');
+          if (cachedAuthRaw) {
+            cachedUserId = JSON.parse(cachedAuthRaw)?.id || null;
           }
+        } catch {}
+
+        if (
+          (lastResolvedUserIdRef.current && lastResolvedUserIdRef.current !== realUserId) ||
+          (cachedUserId && cachedUserId !== realUserId)
+        ) {
+          console.log(`[METFA AUTH] Account switch detected (${lastResolvedUserIdRef.current || cachedUserId} -> ${realUserId}); purging user-scoped caches.`);
+          clearAllUserScopedCaches();
         }
-      } catch {}
+        lastResolvedUserIdRef.current = realUserId;
 
-      // Fetch profile from Supabase Database
-      console.log(`[METFA AUTH] Loading profile for: ${realUserId}`);
-      const dbProfile = await fetchSupabaseProfile(realUserId);
-      if (dbProfile) {
-        console.log(`[METFA AUTH] Profile ID: ${dbProfile.id}`);
-        resolvedProfile = dbProfile;
-      }
+        try {
+          const cachedRaw = localStorage.getItem('metfa_user_profile_v2');
+          if (cachedRaw) {
+            const parsed = JSON.parse(cachedRaw);
+            if (parsed && parsed.id !== realUserId) {
+              console.log(`[METFA AUTH] Cache rejected because IDs differ: cached=${parsed?.id}, current=${realUserId}`);
+              localStorage.removeItem('metfa_user_profile_v2');
+            }
+          }
+        } catch {}
 
-      // Map Supabase User & create profile if needed
-      const { authUser, userProfile: mappedProfile } = await mapSupabaseUserToAuthUser(supabaseUser, session);
-      const finalProfile = resolvedProfile || mappedProfile;
+        // Single authoritative lookup/create path (never masks missing/error DB rows with local cache or synthetic fallbacks)
+        const {
+          authUser,
+          userProfile: mappedProfile,
+          profilePersisted,
+          profilePersistenceError: persistErr,
+        } = await mapSupabaseUserToAuthUser(supabaseUser, session);
 
-      console.log(`[METFA AUTH] Authenticated user: ${authUser.id}`);
+        console.log(`[METFA AUTH] Authenticated user: ${authUser.id}`);
 
-      setUser(authUser);
-      setUserProfile(finalProfile);
-      const activeId: PostingIdentity = {
-        type: 'personal',
-        id: authUser.id,
-        name: finalProfile.name || authUser.name,
-        username: finalProfile.username || authUser.username,
-        avatar: finalProfile.avatar || authUser.avatar,
-        badge: finalProfile.isVerified ? 'Verified Creator' : 'Creator',
-      };
-      setActiveIdentityState(activeId);
-      doSetActiveIdentity(activeId);
+        setUser(authUser);
+        setUserProfile(mappedProfile);
+        const activeId: PostingIdentity = {
+          type: 'personal',
+          id: authUser.id,
+          name: mappedProfile.name || authUser.name,
+          username: mappedProfile.username || authUser.username,
+          avatar: mappedProfile.avatar || authUser.avatar,
+          badge: mappedProfile.isVerified === true ? 'Verified Creator' : 'Creator',
+        };
+        setActiveIdentityState(activeId);
+        doSetActiveIdentity(activeId);
 
-      // Only after successful Supabase resolution, update LocalStorage cache
-      persistSSOSession(authUser, finalProfile);
+        if (profilePersisted) {
+          setProfilePersistenceError(null);
+          // Only after confirmed database persistence, synchronize LocalStorage cache
+          persistSSOSession(authUser, mappedProfile);
+        } else {
+          const errMsg =
+            persistErr ||
+            'Unable to confirm profile persistence in database. Your session remains active; please retry saving your profile.';
+          setProfilePersistenceError(errMsg);
+          try {
+            localStorage.removeItem('metfa_user_profile_v2');
+          } catch {}
+          setAuthNotification({
+            type: 'error',
+            title: 'Profile Sync Pending',
+            message: errMsg,
+          });
+        }
+      })().finally(() => {
+        if (inFlightSessionResolutionRef.current?.promise === resolutionPromise) {
+          inFlightSessionResolutionRef.current = null;
+        }
+      });
+
+      inFlightSessionResolutionRef.current = { userId: realUserId, promise: resolutionPromise };
+      return resolutionPromise;
     } else {
       // If there is NO Supabase session: clear ALL user-scoped caches and set clean guest state
       console.log('[METFA AUTH] Guest mode: no Supabase session');
+      inFlightSessionResolutionRef.current = null;
       lastResolvedUserIdRef.current = null;
+      setProfilePersistenceError(null);
       clearAllUserScopedCaches();
       setUser(GUEST_USER);
       setUserProfile(GUEST_PROFILE);
@@ -273,6 +301,30 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       doSetActiveIdentity(guestIdentity);
     }
   }, []);
+
+  const refreshAuth = useCallback(() => {
+    if (isSupabaseConnected) {
+      supabase.auth.getSession().then(({ data: { session } }) => {
+        resolveSupabaseSession(session);
+      });
+      return;
+    }
+
+    const currentAuth = getActiveSSOUser();
+    const currentProf = getUserProfile();
+    const currentId = getActiveIdentity();
+    setUser(currentAuth);
+    setUserProfile(currentProf);
+    setActiveIdentityState(currentId);
+  }, [isSupabaseConnected, resolveSupabaseSession]);
+
+  const retryProfileSync = useCallback(async () => {
+    if (!isSupabaseConnected) return;
+    const {
+      data: { session },
+    } = await supabase.auth.getSession();
+    await resolveSupabaseSession(session);
+  }, [isSupabaseConnected, resolveSupabaseSession]);
 
   // 1. Initialize Supabase Session on App Startup & Listen to Auth State Changes
   useEffect(() => {
@@ -301,7 +353,8 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
 
         const code = searchParams.get('code');
         const tokenHash = searchParams.get('token_hash');
-        const otpType = searchParams.get('type') || 'email';
+        const otpType = searchParams.get('type') || hashParams.get('type') || 'email';
+        const isRecoveryUrl = otpType === 'recovery';
 
         // 1. Handle error in URL (access_denied, otp_expired, etc.)
         if (error || errorCode) {
@@ -310,11 +363,11 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
           let message = 'The email confirmation link is invalid, expired, or has already been used. Please sign in or request a new confirmation link.';
 
           if (errorCode === 'otp_expired' || (errorDesc && errorDesc.toLowerCase().includes('expired'))) {
-            title = 'Confirmation Link Expired';
-            message = 'This email confirmation link has expired or has already been used. Please sign in to your account or request a new link.';
+            title = 'Verification Link Expired';
+            message = 'This verification or password reset link has expired or has already been used. Please request a new link.';
           } else if (error === 'access_denied') {
             title = 'Access Denied';
-            message = 'The confirmation request was denied. Please sign in or request a new confirmation link.';
+            message = 'The authentication request was denied. Please sign in or request a new link.';
           }
 
           setAuthNotification({
@@ -345,6 +398,9 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
           console.log('[METFA AUTH] Authorization code detected in URL, exchanging for session...');
           // Clean the code parameter from the browser URL immediately to prevent re-processing
           searchParams.delete('code');
+          if (isRecoveryUrl) {
+            searchParams.delete('type');
+          }
           window.history.replaceState(window.history.state, '', url.toString());
 
           supabase.auth.exchangeCodeForSession(code).then(async ({ data, error: exchangeError }) => {
@@ -355,26 +411,35 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
               if (lowerErr.includes('code verifier') || lowerErr.includes('validation_failed')) {
                 setAuthNotification({
                   type: 'info',
-                  title: 'Confirmation Link Opened in Different Context',
-                  message: 'Your email confirmation link was received, but because it was opened in a different browser/application than where you signed up, please sign in with your email and password to access your account.',
+                  title: 'Verification Link Opened in Different Context',
+                  message: 'Your verification link was opened in a different browser or app than where it was requested. Please sign in or request a new link from this browser.',
                   action: 'signin',
                 });
               } else {
                 setAuthNotification({
                   type: 'error',
                   title: 'Verification Failed',
-                  message: 'Unable to verify confirmation code. The link may have expired or already been used. Please sign in.',
+                  message: 'Unable to verify authentication code. The link may have expired or already been used.',
                   action: 'signin',
                 });
               }
               resolveSupabaseSession(null);
             } else if (data?.session) {
               console.log('[METFA AUTH] Session successfully established via code exchange!');
-              setAuthNotification({
-                type: 'success',
-                title: 'Email Confirmed',
-                message: 'Your email address has been verified successfully. Welcome to METFA Social!',
-              });
+              if (isRecoveryUrl) {
+                setIsPasswordRecovery(true);
+                setAuthNotification({
+                  type: 'info',
+                  title: 'Reset Your Password',
+                  message: 'Please set a new password to complete account recovery.',
+                });
+              } else {
+                setAuthNotification({
+                  type: 'success',
+                  title: 'Email Confirmed',
+                  message: 'Your email address has been verified successfully. Welcome to METFA Social!',
+                });
+              }
               await resolveSupabaseSession(data.session);
             } else {
               resolveSupabaseSession(null);
@@ -404,19 +469,31 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
               resolveSupabaseSession(null);
             } else if (data?.session) {
               console.log('[METFA AUTH] Session successfully established via verifyOtp!');
-              setAuthNotification({
-                type: 'success',
-                title: 'Email Confirmed',
-                message: 'Your email address has been verified successfully. Welcome to METFA Social!',
-              });
+              if (isRecoveryUrl) {
+                setIsPasswordRecovery(true);
+                setAuthNotification({
+                  type: 'info',
+                  title: 'Reset Your Password',
+                  message: 'Please set a new password to complete account recovery.',
+                });
+              } else {
+                setAuthNotification({
+                  type: 'success',
+                  title: 'Email Confirmed',
+                  message: 'Your email address has been verified successfully. Welcome to METFA Social!',
+                });
+              }
               await resolveSupabaseSession(data.session);
             } else {
               resolveSupabaseSession(null);
             }
           });
         }
-        // 4. Normal startup: get existing session
+        // 4. Normal startup: get existing session (also detect hash recovery redirect)
         else {
+          if (isRecoveryUrl) {
+            setIsPasswordRecovery(true);
+          }
           supabase.auth.getSession().then(({ data: { session }, error: sessErr }) => {
             if (!isMounted) return;
             if (sessErr) {
@@ -442,10 +519,14 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       if (!isMounted) return;
       console.log(`[Supabase Auth Event]: ${event}`);
 
-      if (event === 'SIGNED_IN' || event === 'INITIAL_SESSION' || event === 'USER_UPDATED' || event === 'TOKEN_REFRESHED') {
+      if (event === 'PASSWORD_RECOVERY') {
+        setIsPasswordRecovery(true);
+        await resolveSupabaseSession(session);
+      } else if (event === 'SIGNED_IN' || event === 'INITIAL_SESSION' || event === 'USER_UPDATED' || event === 'TOKEN_REFRESHED') {
         await resolveSupabaseSession(session);
       } else if (event === 'SIGNED_OUT' || !session) {
         console.log('[METFA AUTH] Guest mode: signed out');
+        setIsPasswordRecovery(false);
         lastResolvedUserIdRef.current = null;
         clearAllUserScopedCaches();
         if (isMounted) {
@@ -525,10 +606,80 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
           name: result.user.name,
           username: result.user.username,
           avatar: result.user.avatar,
-          badge: result.user.isVerified ? 'Verified Creator' : 'Creator',
+          badge: result.user.isVerified === true ? 'Verified Creator' : 'Creator',
         };
         doSetActiveIdentity(activeId);
         setActiveIdentityState(activeId);
+        if (result.profilePersisted === false) {
+          const msg =
+            result.profilePersistenceError ||
+            'Signed in, but your profile could not be saved to the database. Please retry updating your profile.';
+          setProfilePersistenceError(msg);
+          setAuthNotification({
+            type: 'error',
+            title: 'Profile Persistence Required',
+            message: msg,
+          });
+        } else {
+          setProfilePersistenceError(null);
+        }
+      }
+      return result;
+    },
+    []
+  );
+
+  const requestPhoneOtp = useCallback(
+    async (params: {
+      phone: string;
+      isSignUp?: boolean;
+      fullName?: string;
+      username?: string;
+      avatar?: string;
+    }) => {
+      return requestPhoneOtpService(params);
+    },
+    []
+  );
+
+  const verifyPhoneOtp = useCallback(
+    async (params: {
+      phone: string;
+      token: string;
+      fullName?: string;
+      username?: string;
+      avatar?: string;
+    }) => {
+      const result = await verifyPhoneOtpService(params);
+      if (!result.error && result.user && result.user.authType !== 'guest' && result.user.id) {
+        if (isSupabaseConfigured()) {
+          setIsSupabaseConnected(true);
+        }
+        setUser(result.user);
+        setUserProfile(result.profile);
+        const activeId: PostingIdentity = {
+          type: 'personal',
+          id: result.user.id,
+          name: result.user.name,
+          username: result.user.username,
+          avatar: result.user.avatar,
+          badge: result.user.isVerified === true ? 'Verified Creator' : 'Creator',
+        };
+        doSetActiveIdentity(activeId);
+        setActiveIdentityState(activeId);
+        if (result.profilePersisted === false) {
+          const msg =
+            result.profilePersistenceError ||
+            'Phone verified, but your profile could not be saved to the database yet. Please retry.';
+          setProfilePersistenceError(msg);
+          setAuthNotification({
+            type: 'error',
+            title: 'Profile Persistence Required',
+            message: msg,
+          });
+        } else {
+          setProfilePersistenceError(null);
+        }
       }
       return result;
     },
@@ -536,26 +687,32 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
   );
 
   const loginPhone = useCallback(
-    async (phoneNumber: string, name: string, customUsername?: string, customAvatar?: string) => {
-      return saveProfileAndEnter({
-        authMethod: 'phone',
-        identifier: phoneNumber,
-        fullName: name,
-        username: customUsername,
-        avatar: sanitizeAvatarUrl(customAvatar, customUsername || name),
-      });
+    async (_phoneNumber: string, _name: string, _customUsername?: string, _customAvatar?: string) => {
+      return {
+        user: GUEST_USER,
+        profile: GUEST_PROFILE,
+        error: 'Phone authentication requires SMS OTP verification.',
+      };
     },
-    [saveProfileAndEnter]
+    []
   );
 
   const loginGmail = useCallback(
-    async (email: string, name: string, customAvatar?: string, customUsername?: string) => {
+    async (email: string, name: string, customAvatar?: string, customUsername?: string, password?: string) => {
+      if (!password || !password.trim()) {
+        return {
+          user: GUEST_USER,
+          profile: GUEST_PROFILE,
+          error: 'Email authentication requires a user-defined password.',
+        };
+      }
       return saveProfileAndEnter({
         authMethod: 'gmail',
         identifier: email,
         fullName: name,
         username: customUsername,
         avatar: sanitizeAvatarUrl(customAvatar, customUsername || name),
+        password,
       });
     },
     [saveProfileAndEnter]
@@ -580,10 +737,23 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
           name: result.user.name,
           username: result.user.username,
           avatar: result.user.avatar,
-          badge: result.user.isVerified ? 'Verified Creator' : 'Creator',
+          badge: result.user.isVerified === true ? 'Verified Creator' : 'Creator',
         };
         doSetActiveIdentity(activeId);
         setActiveIdentityState(activeId);
+        if (result.profilePersisted === false) {
+          const msg =
+            result.profilePersistenceError ||
+            'Signed in, but your profile could not be verified or saved in the database yet.';
+          setProfilePersistenceError(msg);
+          setAuthNotification({
+            type: 'error',
+            title: 'Profile Sync Pending',
+            message: msg,
+          });
+        } else {
+          setProfilePersistenceError(null);
+        }
       }
       return result;
     },
@@ -614,7 +784,9 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
 
   const logout = useCallback(async () => {
     console.log('[METFA AUTH] Logging out...');
+    inFlightSessionResolutionRef.current = null;
     lastResolvedUserIdRef.current = null;
+    setProfilePersistenceError(null);
     const guestUser = await supabaseSignOut();
     clearAllUserScopedCaches();
     setUser(guestUser);
@@ -632,6 +804,8 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
   }, []);
 
   const updateProfile = useCallback(async (updates: Partial<UserProfile>) => {
+    const { isVerified: _ignoredIsVerified, ...safeUpdates } = updates;
+
     if (isSupabaseConfigured()) {
       // Obtain the authoritative Supabase session user directly from auth.getUser()
       const {
@@ -640,38 +814,53 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
 
       if (!currentSupabaseUser || !currentSupabaseUser.id) {
         console.warn('[METFA AUTH] Cannot update profile: no authenticated Supabase user');
+        setAuthNotification({
+          type: 'error',
+          title: 'Authentication Required',
+          message: 'Please sign in to save profile changes.',
+        });
         return;
       }
 
       const realUserId = currentSupabaseUser.id;
       console.log(`[METFA AUTH] Updating profile for user: ${realUserId}`);
 
+      const { isVerified: _existingVerified, ...safeUserProfile } = userProfile;
       const sanitizedUpdates: Partial<UserProfile> = {
-        ...userProfile,
-        ...updates,
+        ...safeUserProfile,
+        ...safeUpdates,
         id: realUserId,
       };
 
-      // 1. Sync to Supabase public.profiles FIRST (note: never alters existing posts' visibility)
-      const dbProfile = await upsertSupabaseProfile(realUserId, sanitizedUpdates);
+      // 1. Sync to Supabase public.profiles FIRST; fail closed on DB failure (never fake persistence in localStorage)
+      const upsertRes = await upsertSupabaseProfileDetailed(realUserId, sanitizedUpdates);
+      if (!upsertRes.persisted || !upsertRes.profile) {
+        const errMsg =
+          upsertRes.error ||
+          'Database rejected profile update. Your changes were not saved—please try again.';
+        setProfilePersistenceError(errMsg);
+        setAuthNotification({
+          type: 'error',
+          title: 'Profile Update Failed',
+          message: errMsg,
+        });
+        return;
+      }
 
-      const finalProfile: UserProfile = dbProfile
-        ? {
-            ...dbProfile,
-            profilePrivacy: updates.profilePrivacy ?? dbProfile.profilePrivacy ?? userProfile.profilePrivacy ?? 'public',
-            defaultPostAudience:
-              updates.defaultPostAudience ??
-              dbProfile.defaultPostAudience ??
-              userProfile.defaultPostAudience ??
-              'public',
-          }
-        : {
-            ...userProfile,
-            ...sanitizedUpdates,
-            id: realUserId,
-          };
+      setProfilePersistenceError(null);
+      const dbProfile = upsertRes.profile;
+      const finalProfile: UserProfile = {
+        ...dbProfile,
+        isVerified: dbProfile.isVerified === true,
+        profilePrivacy: safeUpdates.profilePrivacy ?? dbProfile.profilePrivacy ?? userProfile.profilePrivacy ?? 'public',
+        defaultPostAudience:
+          safeUpdates.defaultPostAudience ??
+          dbProfile.defaultPostAudience ??
+          userProfile.defaultPostAudience ??
+          'public',
+      };
 
-      // 2. UI and local cache synchronization AFTER database synchronization
+      // 2. UI and local cache synchronization ONLY AFTER confirmed database persistence
       doSaveUserProfile(finalProfile);
       setUserProfile(finalProfile);
 
@@ -681,6 +870,7 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         name: finalProfile.name || user.name,
         username: finalProfile.username || user.username,
         avatar: finalProfile.avatar || user.avatar,
+        isVerified: finalProfile.isVerified === true,
       };
       persistSSOSession(updatedAuth, finalProfile);
       setUser(updatedAuth);
@@ -702,8 +892,9 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     const current = getUserProfile();
     const updated: UserProfile = {
       ...current,
-      ...updates,
+      ...safeUpdates,
       id: user.id || current.id,
+      isVerified: current.isVerified === true,
     };
     doSaveUserProfile(updated);
     setUserProfile(updated);
@@ -714,6 +905,7 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       name: updated.name || currentAuth.name,
       username: updated.username || currentAuth.username,
       avatar: updated.avatar || currentAuth.avatar,
+      isVerified: updated.isVerified === true,
     };
     persistSSOSession(updatedAuth, updated);
     setUser(updatedAuth);
@@ -747,11 +939,19 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         activeIdentity,
         isAuthenticated,
         isSupabaseConnected,
+        isPasswordRecovery,
+        dismissPasswordRecovery,
         sessionToken: user.sessionToken || null,
         metfaId: user.metfaId || '',
         authNotification,
         clearAuthNotification,
+        profilePersistenceError,
+        retryProfileSync,
         resendConfirmation,
+        sendPasswordReset,
+        completePasswordRecovery,
+        requestPhoneOtp,
+        verifyPhoneOtp,
         loginPhone,
         loginGmail,
         saveProfileAndEnter,

@@ -104,6 +104,18 @@ const createFallbackClient = (): any => {
       data: { user: null, session: null },
       error: { message: 'Supabase authentication is not configured.' },
     }),
+    signInWithOtp: async () => ({
+      data: { user: null, session: null },
+      error: { message: 'Supabase authentication is not configured.' },
+    }),
+    verifyOtp: async () => ({
+      data: { user: null, session: null },
+      error: { message: 'Supabase authentication is not configured.' },
+    }),
+    resetPasswordForEmail: async () => ({
+      data: {},
+      error: { message: 'Supabase authentication is not configured.' },
+    }),
     signOut: async () => ({ error: null }),
     updateUser: async () => ({ data: { user: null }, error: null }),
     refreshSession: async () => ({ data: { session: null }, error: null }),
@@ -236,7 +248,7 @@ export function mapSupabaseRowToUserProfile(
     bio: row.bio || '',
     location: row.location || '',
     website: row.website || '',
-    isVerified: row.is_verified ?? true,
+    isVerified: row.is_verified === true,
     joinDate: row.created_at
       ? `Joined ${new Date(row.created_at).toLocaleDateString('en-US', {
           month: 'long',

@@ -94,7 +94,7 @@ export async function fetchAuthorProfileById(authorId: string) {
           display_name: json.profile.name,
           username: json.profile.username,
           avatar_url: json.profile.avatar,
-          is_verified: json.profile.isVerified ?? true,
+          is_verified: json.profile.isVerified === true,
           profile_privacy: normalizeProfilePrivacy(json.profile.profilePrivacy),
         };
         authorProfileCache.set(authorId, p);
@@ -160,7 +160,7 @@ export function mapSupabaseRowToCommunityPost(row: SupabasePostRow): CommunityPo
       name: authorName,
       username: authorUsername,
       avatar: authorAvatar,
-      isVerified: row.author?.is_verified ?? true,
+      isVerified: (row.author?.is_verified ?? cachedAuthor?.is_verified) === true,
       profilePrivacy: authorProfilePrivacy,
     },
     authorProfilePrivacy,

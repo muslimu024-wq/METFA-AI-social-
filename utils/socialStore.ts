@@ -78,27 +78,20 @@ export const saveAuthUser = (user: AuthUser): void => {
   persistSSOSession(user);
 };
 
-export const loginWithPhone = async (phoneNumber: string, name: string): Promise<AuthUser> => {
-  const res = await ssoLoginWithPhone(phoneNumber, name);
-  const user = res.user;
-
-  addNotification({
-    type: 'system',
-    title: 'Welcome to Metfa Social',
-    message: `Logged in successfully with phone ${phoneNumber}. Unified Metfa ID: ${user.metfaId}.`,
-    actor: {
-      name: user.name,
-      username: user.username,
-      avatar: user.avatar,
-    },
-    linkTab: 'profile',
-  });
-
-  return user;
+export const loginWithPhone = async (_phoneNumber: string, _name: string): Promise<AuthUser> => {
+  throw new Error('Phone authentication requires SMS OTP verification.');
 };
 
-export const loginWithGmail = async (email: string, name: string, customAvatar?: string): Promise<AuthUser> => {
-  const res = await ssoLoginWithGmail(email, name, customAvatar);
+export const loginWithGmail = async (
+  email: string,
+  name: string,
+  customAvatar?: string,
+  password?: string
+): Promise<AuthUser> => {
+  const res = await ssoLoginWithGmail(email, name, customAvatar, undefined, password);
+  if (res.error || !res.user || res.user.authType === 'guest') {
+    throw new Error(res.error || 'Email authentication requires a valid password.');
+  }
   const user = res.user;
 
   addNotification({

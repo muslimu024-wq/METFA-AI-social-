@@ -1,0 +1,51 @@
+-- ============================================================================
+-- METFA SOCIAL — PHASE 2 ROLLBACK REFERENCE (REVIEW ONLY — DO NOT EXECUTE)
+-- File: supabase/proposed_phase2/99_rollback_reference.sql
+--
+-- PURPOSE:
+--   Reference rollback statements if an operational defect is discovered after
+--   applying Migrations 01–03.
+--
+-- CRITICAL SAFETY NOTES & LIMITATIONS:
+--   1. NEVER restore `is_verified SET DEFAULT true`. On rollback, keep
+--      `DEFAULT false` so new accounts never silently revert to verified=true.
+--   2. DO NOT bulk-update existing `public.profiles.is_verified` values; both
+--      legitimate verified profiles and any admin-approved rows remain intact.
+--   3. `public.v2_audit_logs` records created by v2_decide_user_verification()
+--      are strictly immutable (`trg_v2_audit_logs_immutable`) and CANNOT be
+--      deleted or rolled back after commit.
+--   4. Dropping `protect_profile_is_verified` or `v2_decide_user_verification`
+--      re-opens direct PostgREST self-promotion unless RLS/column grants or
+--      replacement triggers remain in place.
+--
+-- EXECUTION ROLE: postgres (privileged DBA / Supabase SQL Editor)
+-- ============================================================================
+
+-- Rollback Migration 03 (Part B & Part A if needed)
+-- BEGIN;
+-- -- Restore public SELECT only as temporary emergency compatibility if a client query breaks
+-- DROP POLICY IF EXISTS "profiles_select_own" ON public.profiles;
+-- CREATE POLICY "Public profiles are viewable by everyone"
+--   ON public.profiles FOR SELECT USING (true);
+-- GRANT SELECT ON public.profiles TO anon, authenticated;
+-- DROP VIEW IF EXISTS public.public_profiles;
+-- COMMIT;
+
+-- Rollback Migration 02 (Remove new Admin RPC while keeping audit logs & tables intact)
+-- BEGIN;
+-- REVOKE ALL ON FUNCTION public.v2_decide_user_verification(UUID, TEXT, TEXT, UUID, TEXT) FROM authenticated;
+-- DROP FUNCTION IF EXISTS public.v2_decide_user_verification(UUID, TEXT, TEXT, UUID, TEXT);
+-- DROP INDEX IF EXISTS public.idx_v2_verification_one_active_per_user;
+-- COMMIT;
+
+-- Rollback Migration 01 (Disable auth trigger or relax NOT NULL while KEEPING DEFAULT false)
+-- BEGIN;
+-- DROP TRIGGER IF EXISTS on_auth_user_created ON auth.users;
+-- DROP FUNCTION IF EXISTS public.handle_new_user();
+-- -- Only drop protect trigger if replacing it; removing it completely re-exposes self-promotion:
+-- -- DROP TRIGGER IF EXISTS on_profiles_protect_is_verified ON public.profiles;
+-- -- DROP FUNCTION IF EXISTS public.protect_profile_is_verified();
+-- -- Allow NULL temporarily if legacy inserter omits is_verified (never restore DEFAULT true):
+-- -- ALTER TABLE public.profiles ALTER COLUMN is_verified DROP NOT NULL;
+-- ALTER TABLE public.profiles ALTER COLUMN is_verified SET DEFAULT false;
+-- COMMIT;

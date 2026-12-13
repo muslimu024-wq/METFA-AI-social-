@@ -572,7 +572,7 @@ export async function fetchIncomingFollowRequests(): Promise<{
               name: p?.display_name || uname,
               username: uname,
               avatar: sanitizeAvatarUrl(p?.avatar_url, uname) || GUEST_AVATAR,
-              isVerified: Boolean(p?.is_verified),
+              isVerified: p?.is_verified === true,
             },
           };
         }),
@@ -595,7 +595,7 @@ export async function fetchIncomingFollowRequests(): Promise<{
           name: p?.display_name || uname,
           username: uname,
           avatar: sanitizeAvatarUrl(p?.avatar_url, uname) || GUEST_AVATAR,
-          isVerified: Boolean(p?.is_verified),
+          isVerified: p?.is_verified === true,
         },
       };
     });
@@ -765,7 +765,7 @@ export async function fetchFollowers(targetUserId: string): Promise<{ followers:
           displayName: p?.display_name || p?.username || 'Metfa Creator',
           username: p?.username || 'creator',
           avatarUrl: p?.avatar_url,
-          isVerified: !!p?.is_verified,
+          isVerified: p?.is_verified === true,
           bio: p?.bio,
           followedAt: row.created_at,
         };
@@ -812,7 +812,7 @@ export async function fetchFollowing(targetUserId: string): Promise<{ following:
           displayName: p?.display_name || p?.username || 'Metfa Creator',
           username: p?.username || 'creator',
           avatarUrl: p?.avatar_url,
-          isVerified: !!p?.is_verified,
+          isVerified: p?.is_verified === true,
           bio: p?.bio,
           followedAt: row.created_at,
         };

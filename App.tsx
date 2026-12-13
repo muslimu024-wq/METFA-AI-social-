@@ -19,7 +19,17 @@ const AISettingsModal = lazy(() => import('./components/AISettingsModal'));
 const V2Dashboard = lazy(() => import('./components/v2/V2Dashboard'));
 
 export function App() {
-  const { user, userProfile, isAuthenticated, isSupabaseConnected, sessionToken, metfaId, authNotification, clearAuthNotification } = useAuth();
+  const {
+    user,
+    userProfile,
+    isAuthenticated,
+    isPasswordRecovery,
+    isSupabaseConnected,
+    sessionToken,
+    metfaId,
+    authNotification,
+    clearAuthNotification,
+  } = useAuth();
 
   // App Navigation: Social-First Architecture - Sync with PWA shortcuts and URL query params
   const [activeTab, setActiveTab] = useState<'chat' | 'v2' | SocialSubTab>(() => {
@@ -205,15 +215,24 @@ export function App() {
   const [isCreateGroupOpen, setIsCreateGroupOpen] = useState(false);
   const [isApiKeysModalOpen, setIsApiKeysModalOpen] = useState(false);
 
+  // Automatically open password recovery modal when Supabase emits PASSWORD_RECOVERY
+  useEffect(() => {
+    if (isPasswordRecovery) {
+      setIsAuthModalOpen(true);
+    }
+  }, [isPasswordRecovery]);
+
   // Automatically dismiss all active modals and overlays when navigating between tabs
   useEffect(() => {
-    setIsAuthModalOpen(false);
+    if (!isPasswordRecovery) {
+      setIsAuthModalOpen(false);
+    }
     setIsRewardedAdOpen(false);
     setIsCreatePageOpen(false);
     setIsCreateGroupOpen(false);
     setIsApiKeysModalOpen(false);
     setShareModalData(null);
-  }, [activeTab]);
+  }, [activeTab, isPasswordRecovery]);
 
   // PWA Install Prompt & Standalone Mode Detection
   const [installPrompt, setInstallPrompt] = useState<any>(null);
@@ -372,7 +391,7 @@ export function App() {
 
     // Global listener to trigger Auth Modal from any deep action
     const handleOpenAuth = () => {
-      if (isAuthenticated) return;
+      if (isAuthenticated && !isPasswordRecovery) return;
       setIsAuthModalOpen(true);
     };
     const handleOpenApiKeys = () => setIsApiKeysModalOpen(true);
@@ -624,10 +643,10 @@ export function App() {
       )}
 
       {/* 4. Global SSO Auth Modal */}
-      {isAuthModalOpen && !isAuthenticated && (
+      {isAuthModalOpen && (!isAuthenticated || isPasswordRecovery) && (
         <Suspense fallback={null}>
           <AuthModal
-            isOpen={isAuthModalOpen && !isAuthenticated}
+            isOpen={isAuthModalOpen && (!isAuthenticated || isPasswordRecovery)}
             onClose={() => setIsAuthModalOpen(false)}
           />
         </Suspense>

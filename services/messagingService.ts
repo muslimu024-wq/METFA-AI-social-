@@ -89,7 +89,7 @@ function mapSupabaseRowToMessage(row: any, senderProfile?: UserProfile): Message
     username: row.sender.username || 'creator',
     avatar: sanitizeAvatarUrl(row.sender.avatar_url, row.sender.username || row.sender.name),
     bio: row.sender.bio || '',
-    isVerified: Boolean(row.sender.is_verified),
+    isVerified: row.sender.is_verified === true,
     joinDate: row.sender.created_at || 'Recently',
     stats: row.sender.stats || { postsCount: 0, followersCount: 0, followingCount: 0, totalLikes: 0, reelsCount: 0 },
   } : undefined);
@@ -286,7 +286,7 @@ export async function fetchUserConversations(currentUserId: string): Promise<{
           username: m.profile.username || 'creator',
           avatar: sanitizeAvatarUrl(m.profile.avatar_url, m.profile.username || m.profile.display_name),
           bio: m.profile.bio || '',
-          isVerified: Boolean(m.profile.is_verified),
+          isVerified: m.profile.is_verified === true,
           joinDate: 'Joined recently',
           stats: { postsCount: 0, followersCount: 0, followingCount: 0, totalLikes: 0, reelsCount: 0 },
         } : undefined;

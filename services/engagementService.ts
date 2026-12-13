@@ -79,7 +79,7 @@ export function mapRowToPostComment(row: any): PostComment {
       name: authorName,
       username: authorUsername,
       avatar: authorAvatar,
-      isVerified: profile.is_verified ?? true,
+      isVerified: profile.is_verified === true,
     },
     text: row.content,
     timestamp,

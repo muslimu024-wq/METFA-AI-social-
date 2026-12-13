@@ -220,7 +220,7 @@ export const V2CreatorModule: React.FC = () => {
     }
   };
 
-  const handleAddCreator = (e: React.FormEvent) => {
+  const handleAddCreator = async (e: React.FormEvent) => {
     e.preventDefault();
     setSuccessMsg(null);
     setErrorMsg(null);
@@ -231,38 +231,42 @@ export const V2CreatorModule: React.FC = () => {
     }
 
     const cleanUsername = reviewUsername.trim().replace(/^@/, '');
-    
-    // Call server API
-    getClientAuthToken().then((token) => {
-      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-      if (token) headers['Authorization'] = `Bearer ${token}`;
-      fetch('/api/v2/creator/profiles', {
+
+    try {
+      const token = await getClientAuthToken();
+      if (!token) {
+        setErrorMsg('Authentication required to save creator profile.');
+        return;
+      }
+
+      const res = await fetch('/api/v2/creator/profiles', {
         method: 'POST',
-        headers,
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
         body: JSON.stringify({
           username: cleanUsername,
           displayName: reviewDisplayName.trim(),
-          tier: reviewInitialTier,
-          qualityMultiplier: reviewMultiplier,
         }),
-      })
-        .then((res) => res.json())
-        .then((data) => {
-          if (data.profile) {
-            setCreators((prev) => [data.profile, ...prev.filter((p) => p.userId !== data.profile.userId)]);
-            setSelectedCreator(data.profile);
-            setSuccessMsg(`Creator @${data.profile.username} successfully onboarded and activated.`);
-            setActiveTab('roster');
-          }
-        })
-        .catch((err) => {
-          setErrorMsg(`Failed to onboard creator: ${err.message || String(err)}`);
-        });
-    });
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok || !data?.success || !data?.persisted || !data?.profile) {
+        setErrorMsg(
+          data?.error || `Failed to save creator profile (${res.status}). No changes were persisted.`
+        );
+        return;
+      }
 
-    // Reset Form
-    setReviewUsername('');
-    setReviewDisplayName('');
+      setCreators((prev) => [data.profile, ...prev.filter((p) => p.userId !== data.profile.userId)]);
+      setSelectedCreator(data.profile);
+      setSuccessMsg(`Creator @${data.profile.username} saved to database.`);
+      setActiveTab('roster');
+      setReviewUsername('');
+      setReviewDisplayName('');
+    } catch (err: any) {
+      setErrorMsg(`Failed to onboard creator: ${err?.message || String(err)}`);
+    }
   };
 
   const filteredCreators = creators.filter((c) => {
@@ -505,9 +509,9 @@ export const V2CreatorModule: React.FC = () => {
         {activeTab === 'review' && (
           <div className="bg-white rounded-2xl border border-slate-200 p-5 sm:p-6 shadow-2xs space-y-5">
             <div>
-              <h2 className="text-base font-bold text-slate-900">Onboard & Approve Creator Account</h2>
+              <h2 className="text-base font-bold text-slate-900">Update Authenticated Creator Profile</h2>
               <p className="text-xs text-slate-500">
-                Grant monetization clearance, define initial tier badge, and assign engagement quality multiplier.
+                Persist your creator username and display name. Verification tier and multipliers are derived authoritatively on the server.
               </p>
             </div>
 
