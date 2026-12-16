@@ -107,7 +107,7 @@ cols AS (
 uniq_idx AS (
   SELECT
     a.attname AS column_name,
-    ic.relname AS index_name,
+    ic.relname::text AS index_name,
     i.indisprimary AS is_primary,
     i.indisunique AS is_unique
   FROM target t
